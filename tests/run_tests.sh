@@ -1,18 +1,21 @@
 #!/bin/sh
 set -eu
+# Never power the test machine off: --shutdown only prints the command it would run.
+export DISKMEDIC_POWEROFF_DRY_RUN=1
 ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 TMPDIR_TEST=$(mktemp -d)
 trap 'rm -rf "$TMPDIR_TEST"' EXIT HUP INT TERM
 BIN="$TMPDIR_TEST/diskmedic"
 cc -O2 -Wall -Wextra -Werror -std=c99 "$ROOT/diskmedic.c" -o "$BIN"
 "$BIN" --version >"$TMPDIR_TEST/version.txt"
-grep -q 'DiskMedic 1.15.0' "$TMPDIR_TEST/version.txt"
+grep -q 'DiskMedic 1.16.0' "$TMPDIR_TEST/version.txt"
 "$BIN" --help >"$TMPDIR_TEST/help.txt"
 grep -q -- '--smart' "$TMPDIR_TEST/help.txt"
 grep -q -- '--secure-erase' "$TMPDIR_TEST/help.txt"
 grep -q -- '--trim' "$TMPDIR_TEST/help.txt"
 grep -q -- '--force' "$TMPDIR_TEST/help.txt"
 grep -q 'Space select.*Enter start.*q quit' "$TMPDIR_TEST/help.txt"
+grep -q -- '--shutdown-delay' "$TMPDIR_TEST/help.txt"
 
 expect_status() {
     wanted=$1
@@ -43,6 +46,16 @@ expect_status 2 /dev/null --trim --zero
 expect_status 2 --tui --trim
 expect_status 1 /dev/null --trim
 expect_status 1 /dev/null --zero --force
+# Automatic power-off: option checks, and no power-off when the operation could not start.
+expect_status 2 /dev/null --tui --shutdown
+expect_status 2 /dev/null --verify --shutdown-delay abc
+expect_status 2 /dev/null --verify --shutdown-delay -5
+expect_status 2 /dev/null --verify --shutdown-delay 90000
+expect_status 2 --shutdown-delay
+expect_status 2 --shutdown
+grep -q "interactive terminal" "$TMPDIR_TEST/err.txt"
+expect_status 1 /dev/null --verify --shutdown-delay 0
+! grep -q 'Dry run' "$TMPDIR_TEST/err.txt"
 
 # SMART display on fabricated data (failing HDD, healthy SSD, healthy/failing NVMe, SAS).
 cc -O2 -Wall -Wextra -Werror -std=c99 -Wno-unused-function "$ROOT/tests/smart_fixture_test.c" -o "$TMPDIR_TEST/smart"

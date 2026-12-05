@@ -75,8 +75,8 @@ Téléchargez l'archive et `SHA256SUMS` depuis la page [Releases](../../releases
 
 ```sh
 sha256sum -c SHA256SUMS --ignore-missing   # facultatif : contrôle d'intégrité
-tar -xzf diskmedic-1.15.0-linux-x86_64.tar.gz
-cd diskmedic-1.15.0-linux-x86_64
+tar -xzf diskmedic-1.16.0-linux-x86_64.tar.gz
+cd diskmedic-1.16.0-linux-x86_64
 sudo ./diskmedic --help
 ```
 
@@ -117,6 +117,7 @@ sudo ./diskmedic /dev/nvme0n1 --trim                       # TRIM complet (SSD) 
 sudo ./diskmedic /dev/nvme0n1 --secure-erase               # effacement firmware       ⚠
 sudo ./diskmedic                                           # menu multi-disques
 sudo ./diskmedic --tui /dev/sdX                            # menu pour un seul disque
+sudo ./diskmedic --shutdown                                # menu multi-disques, extinction à la fin
 ```
 
 Une seule opération est acceptée par invocation.
@@ -135,6 +136,8 @@ Une seule opération est acceptée par invocation.
 | `--force` | Avec `--zero` ou `--slow-repair` : lance l'opération même sur un SSD |
 | `--tui` | Menu interactif ; sans périphérique, sélection de plusieurs disques |
 | `--no-color` | Sans couleurs (la variable d'environnement `NO_COLOR` fait de même) |
+| `--shutdown` | Éteint l'ordinateur une fois l'opération terminée, après un compte à rebours (Entrée ou Ctrl+C l'annule). Fonctionne aussi avec le menu multi-disques. Pas d'extinction après une interruption ou une opération refusée |
+| `--shutdown-delay N` | Compte à rebours avant l'extinction, en secondes (par défaut : 60, maximum : 86400) ; implique `--shutdown` |
 | `--help`, `-h` / `--version` | Aide / version |
 
 **Codes de sortie**
@@ -173,7 +176,7 @@ Les disques sélectionnés sont **traités en parallèle**, un processus par dis
 
 ```
 ╔════════════════════════════════════════════════════════════════════════════════════════╗
-║DiskMedic 1.15.0 · Slow scan · 3 disk(s) in parallel                            00:00:26║
+║DiskMedic 1.16.0 · Slow scan · 3 disk(s) in parallel                            00:00:26║
 ╠════════════════════════════════════════════════════════════════════════════════════════╣
 ║> /dev/sde · scsi_debug · 209.7 MB                                    RUNNING · 00:00:26║
 ║  Step: Pass 1/2: timing                                                  unreadable: 10║
@@ -192,7 +195,7 @@ Les disques sélectionnés sont **traités en parallèle**, un processus par dis
 ╠════════════════════════════════════════════════════════════════════════════════════════╣
 ║Running: 3 · Finished: 0 (OK: 0, failed: 0)                       all done in ≈ 00:00:14║
 ║Logs: /root/diskmedic-20261127-031832                                                   ║
-║↑/↓ choose a disk · Enter view its log · q interrupt all operations                     ║
+║↑/↓ choose a disk · Enter view its log · s power off when done · q interrupt all        ║
 ╚════════════════════════════════════════════════════════════════════════════════════════╝
 ```
 
@@ -207,6 +210,7 @@ Pour chaque disque, le tableau de bord montre :
 Si la fenêtre est petite, l'affichage passe à deux lignes par disque.
 
 - **Suivre un disque** : ↑/↓ choisit un disque, Entrée affiche son journal en plein écran et le tient à jour pendant que les opérations continuent ; `q`, Échap ou Entrée revient au tableau de bord. La ligne du bas donne aussi le temps restant pour le disque le plus lent.
+- **Extinction en fin de travail** : `s` active ou désactive l'extinction automatique à tout moment (ou lancez avec `--shutdown`) ; le tableau de bord affiche alors « Power off when done: ON ». Quand tous les disques ont fini, le résumé et les rapports sont affichés, puis un compte à rebours démarre (60 s, ou `--shutdown-delay`) : Entrée ou Ctrl+C l'annule. Les disques sont vidés (`sync`), puis l'ordinateur est éteint avec `systemctl poweroff`, ou `shutdown -h now`, ou `poweroff`. Interrompre les opérations annule l'extinction. Les rapports restent dans le répertoire des journaux.
 - **Interruption** : `q` ou Ctrl+C, puis `y` pour confirmer. Le résumé indique l'étape et le pourcentage atteints par chaque disque. Un Secure Erase ne peut pas être interrompu, car c'est le firmware du disque qui l'exécute.
 - **Journaux** : un dossier `diskmedic-AAAAMMJJ-HHMMSS/` est créé dans le dossier courant (ou dans `/tmp`). Il contient un `sdX.log` par disque, plus un `sdX.csv` pour la vérification et le scan. Sous `sudo`, les fichiers sont attribués à l'utilisateur appelant.
 - **Fin** : le terminal normal affiche d'abord un résumé `[OK]` / `[FAILED]` / `[INTERRUPTED]`, puis le rapport de chaque disque, puis un récapitulatif sur une ligne. Pour SMART, un disque dont le verdict n'est pas sain apparaît en `[WARNING]`, `[CRITICAL]` ou `[UNKNOWN]`, et le tableau de bord le compte comme alerte SMART.

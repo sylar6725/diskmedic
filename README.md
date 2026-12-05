@@ -74,8 +74,8 @@ Download the archive and `SHA256SUMS` from the [Releases](../../releases/latest)
 
 ```sh
 sha256sum -c SHA256SUMS --ignore-missing   # optional: integrity check
-tar -xzf diskmedic-1.15.0-linux-x86_64.tar.gz
-cd diskmedic-1.15.0-linux-x86_64
+tar -xzf diskmedic-1.16.0-linux-x86_64.tar.gz
+cd diskmedic-1.16.0-linux-x86_64
 sudo ./diskmedic --help
 ```
 
@@ -116,6 +116,7 @@ sudo ./diskmedic /dev/nvme0n1 --trim                       # full TRIM (SSD)    
 sudo ./diskmedic /dev/nvme0n1 --secure-erase               # firmware erase           ⚠
 sudo ./diskmedic                                           # multi-disk menu
 sudo ./diskmedic --tui /dev/sdX                            # menu for a single disk
+sudo ./diskmedic --shutdown                                # multi-disk menu, power off at the end
 ```
 
 Only one operation is accepted per run.
@@ -134,6 +135,8 @@ Only one operation is accepted per run.
 | `--force` | With `--zero` or `--slow-repair`: runs the operation even on an SSD |
 | `--tui` | Interactive menu; without a device, multi-disk selection |
 | `--no-color` | No colors (the `NO_COLOR` environment variable does the same) |
+| `--shutdown` | Powers the computer off once the operation is finished, after a countdown (Enter or Ctrl+C cancels). Also works with the multi-disk menu. No power-off after an interruption or a refused operation |
+| `--shutdown-delay N` | Countdown before the power-off, in seconds (default: 60, maximum: 86400); implies `--shutdown` |
 | `--help`, `-h` / `--version` | Help / version |
 
 **Exit codes**
@@ -172,7 +175,7 @@ The selected disks are **processed in parallel**, one process per disk, and foll
 
 ```
 ╔════════════════════════════════════════════════════════════════════════════════════════╗
-║DiskMedic 1.15.0 · Slow scan · 3 disk(s) in parallel                            00:00:26║
+║DiskMedic 1.16.0 · Slow scan · 3 disk(s) in parallel                            00:00:26║
 ╠════════════════════════════════════════════════════════════════════════════════════════╣
 ║> /dev/sde · scsi_debug · 209.7 MB                                    RUNNING · 00:00:26║
 ║  Step: Pass 1/2: timing                                                  unreadable: 10║
@@ -191,7 +194,7 @@ The selected disks are **processed in parallel**, one process per disk, and foll
 ╠════════════════════════════════════════════════════════════════════════════════════════╣
 ║Running: 3 · Finished: 0 (OK: 0, failed: 0)                       all done in ≈ 00:00:14║
 ║Logs: /root/diskmedic-20261127-031832                                                   ║
-║↑/↓ choose a disk · Enter view its log · q interrupt all operations                     ║
+║↑/↓ choose a disk · Enter view its log · s power off when done · q interrupt all        ║
 ╚════════════════════════════════════════════════════════════════════════════════════════╝
 ```
 
@@ -206,6 +209,7 @@ For each disk, the dashboard shows:
 In a small window, the display switches to two lines per disk.
 
 - **Following one disk**: ↑/↓ chooses a disk, Enter shows its log full screen and keeps it up to date while the operations go on; `q`, Esc or Enter goes back to the dashboard. The bottom line also gives the time left for the slowest disk.
+- **Power off when done**: `s` turns the automatic power-off on or off at any time (or start with `--shutdown`); the dashboard then shows "Power off when done: ON". Once every disk is finished, the summary and the reports are printed, then a countdown starts (60 s, or `--shutdown-delay`): Enter or Ctrl+C cancels it. The disks are flushed (`sync`), then the computer is powered off with `systemctl poweroff`, or `shutdown -h now`, or `poweroff`. Interrupting the operations cancels the power-off. The reports stay in the log directory.
 - **Interrupting**: `q` or Ctrl+C, then `y` to confirm. The summary shows the step and percentage each disk had reached. A Secure Erase cannot be interrupted, because the disk's firmware runs it.
 - **Logs**: a `diskmedic-YYYYMMDD-HHMMSS/` directory is created in the current directory (or in `/tmp`). It holds one `sdX.log` per disk, plus an `sdX.csv` for verification and scans. Under `sudo`, the files are given to the calling user.
 - **End**: the normal terminal first shows an `[OK]` / `[FAILED]` / `[INTERRUPTED]` summary, then each disk's report, then a one-line recap. For SMART, a disk whose verdict is not healthy shows as `[WARNING]`, `[CRITICAL]` or `[UNKNOWN]`, and the dashboard counts it as a SMART alert.

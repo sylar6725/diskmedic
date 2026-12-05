@@ -2,6 +2,8 @@
 # Functional tests on a virtual disk (loop device backed by a file).
 # Never touches real disks. Needs root and losetup; otherwise: SKIP.
 set -eu
+# Never power the test machine off: --shutdown only prints the command it would run.
+export DISKMEDIC_POWEROFF_DRY_RUN=1
 if [ "$(id -u)" -ne 0 ] || ! command -v losetup >/dev/null 2>&1; then
     echo "SKIP: loop device tests (root + losetup required)"; exit 0
 fi
@@ -46,7 +48,12 @@ echo "- verify"; run "" 0 "$LOOP" --verify --log "$T/v.csv"
 grep -q 'O_DIRECT' "$T/err" || fail "verify without O_DIRECT"
 echo "- scan-slow"; run "" 0 "$LOOP" --scan-slow --log "$T/s.csv"
 echo "- smart on a non-ATA device"; run "" 1 "$LOOP" --smart
-echo "- zero refused without YES"; before=$(md5sum <"$LOOP"); run "no" 2 "$LOOP" --zero
+echo "- --shutdown: power-off once the operation is finished (dry run)"
+run "" 0 "$LOOP" --verify --shutdown-delay 1
+grep -q 'will power off in 1 s' "$T/err" || fail "power-off countdown missing"
+grep -q 'Dry run: /.*\(systemctl poweroff\|shutdown -h now\|poweroff\)$' "$T/err" || fail "power-off command not run"
+echo "- zero refused without YES"; before=$(md5sum <"$LOOP"); run "no" 2 "$LOOP" --zero --shutdown-delay 0
+grep -q 'Dry run' "$T/err" && fail "power-off after a declined confirmation"
 [ "$before" = "$(md5sum <"$LOOP")" ] || fail "data modified without confirmation"
 echo "- slow-repair on a healthy disk: data intact, nothing confirmed"
 run "YES" 0 "$LOOP" --slow-repair --log "$T/r.csv"
