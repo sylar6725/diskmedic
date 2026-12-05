@@ -30,7 +30,7 @@
 #include <sys/mman.h>
 #include <sys/wait.h>
 
-#define DISKMEDIC_VERSION "1.15.0"
+#define DISKMEDIC_VERSION "1.16.0"
 #define BUF_SIZE (1024U * 1024U)
 #define ATA_TIMEOUT_MS (24U * 60U * 60U * 1000U)
 #define ATA_IDENTIFY 0xEC
@@ -44,7 +44,8 @@
 #define ATA_DISABLE_PASSWORD 0xF6
 
 typedef struct {
-    int smart_only, secure_erase, zero, verify, slow_scan, slow_repair, tui, trim, force, no_color;
+    int smart_only, secure_erase, zero, verify, slow_scan, slow_repair, tui, trim, force, no_color, shutdown;
+    unsigned shutdown_delay;
     double slow_factor;
     const char *device;
     const char *log_path;
@@ -87,6 +88,9 @@ static struct termios term_saved;
 static volatile sig_atomic_t term_saved_ok = 0;
 static volatile sig_atomic_t ui_resized = 0;
 static int opt_no_color = 0;
+/* Automatic power-off once every operation is finished (--shutdown, or the s key on the dashboard). */
+static int shutdown_armed = 0;
+static unsigned shutdown_delay = 60;
 
 /* Async-signal-safe: leaves the alternate screen and gives back the saved terminal mode. */
 static void term_leave_screen(void) {
@@ -295,18 +299,24 @@ static void usage(FILE *f) {
         "  --force             With --zero or --slow-repair: run anyway on an SSD\n"
         "  --tui               Interactive menu; without a disk: disks processed in parallel\n"
         "  --no-color          No colors (the NO_COLOR environment variable does the same)\n"
+        "  --shutdown          Power the computer off once every operation is finished\n"
+        "                      (countdown first: Enter or Ctrl+C cancels). Also works with\n"
+        "                      the multi-disk TUI; not after an interruption\n"
+        "  --shutdown-delay N  Countdown before the power-off, in seconds (default: 60;\n"
+        "                      implies --shutdown)\n"
         "  --help, -h          Shows this help\n"
         "  --version           Shows the version\n\n"
         "Interactive interface (TUI):\n"
         "  Selection: ↑/↓ move, Space select, a select all, Enter start, q quit\n"
         "  Menus: ↑/↓ + Enter, or 1-7 directly; q goes back\n"
-        "  Dashboard: ↑/↓ choose a disk, Enter view its live log, q interrupt all\n"
+        "  Dashboard: ↑/↓ choose a disk, Enter view its live log, s power off when\n"
+        "             all is done (on/off), q interrupt all\n"
         "  Reports and logs: ↑/↓ scroll, q or Esc to close\n"
         "  PgUp/PgDn and Home/End work in every list\n\n"
         "Example: sudo diskmedic /dev/sdX --smart\n", DISKMEDIC_VERSION);
 }
 static int parse_options(int argc, char **argv, options_t *o) {
-    memset(o, 0, sizeof(*o)); o->slow_factor = 4.0;
+    memset(o, 0, sizeof(*o)); o->slow_factor = 4.0; o->shutdown_delay = 60;
     o->device = NULL; o->log_path = NULL;
     for (int i = 1; i < argc; i++) {
         if (!strcmp(argv[i], "--smart") || !strcmp(argv[i], "--smart-only")) o->smart_only = 1;
@@ -317,6 +327,12 @@ static int parse_options(int argc, char **argv, options_t *o) {
         else if (!strcmp(argv[i], "--verify")) o->verify = 1;
         else if (!strcmp(argv[i], "--tui")) o->tui = 1;
         else if (!strcmp(argv[i], "--no-color")) o->no_color = 1;
+        else if (!strcmp(argv[i], "--shutdown")) o->shutdown = 1;
+        else if (!strcmp(argv[i], "--shutdown-delay") && i + 1 < argc) {
+            char *end; errno = 0; unsigned long v = strtoul(argv[++i], &end, 10);
+            if (errno || end == argv[i] || *end || !isdigit((unsigned char)argv[i][0]) || v > 86400UL) return -1;
+            o->shutdown_delay = (unsigned)v; o->shutdown = 1;
+        }
         else if (!strcmp(argv[i], "--log") && i + 1 < argc && argv[i+1][0] != '-') o->log_path = argv[++i];
         else if (!strncmp(argv[i], "--log=", 6) && argv[i][6]) o->log_path = argv[i] + 6;
         else if (!strcmp(argv[i], "--scan-slow") || !strcmp(argv[i], "--slow-scan")) o->slow_scan = 1;
@@ -331,6 +347,8 @@ static int parse_options(int argc, char **argv, options_t *o) {
     if (o->device && o->device[0] != '/') return -1;
     if (o->tui) {
         if (o->log_path || o->smart_only || o->secure_erase || o->zero || o->verify || o->slow_scan || o->trim || o->force) return -1;
+        /* The single-disk menu has no end: power-off only follows the multi-disk dashboard. */
+        if (o->shutdown && o->device) return -1;
         return 0;
     }
     if (!(o->smart_only || o->secure_erase || o->zero || o->verify || o->slow_scan || o->trim)) {
@@ -3683,7 +3701,7 @@ static void dash_draw(const job_t *jobs, size_t njobs, const worker_slot_t *slot
     }
     print_tui_line_lr(left, right, NULL);
     snprintf(left, sizeof(left), "Logs: %s", logdir);
-    print_tui_line(left);
+    print_tui_line_lr(left, shutdown_armed ? "Power off when done: ON" : "", ui_col(COL_YELLOW));
     print_tui_line(footer);
     print_tui_rule('B', 'B');
     fputs("\033[J", mf);
@@ -3720,6 +3738,88 @@ static int run_disk_operation(int operation, const char *dev, int mutating) {
     }
     close(fd);
     return one;
+}
+
+/* ---------- Automatic power-off ---------- */
+/* Full path of an executable found in PATH or in the usual system directories, or NULL. */
+static const char *find_tool(const char *name) {
+    static char found[PATH_MAX];
+    const char *env = getenv("PATH");
+    char dirs[4096];
+    snprintf(dirs, sizeof(dirs), "%s:/usr/sbin:/sbin:/usr/bin:/bin", env ? env : "");
+    for (char *save = NULL, *d = strtok_r(dirs, ":", &save); d; d = strtok_r(NULL, ":", &save)) {
+        if (d[0] != '/') continue;                  /* never a relative directory */
+        if (snprintf(found, sizeof(found), "%s/%s", d, name) >= (int)sizeof(found)) continue;
+        if (access(found, X_OK) == 0) return found;
+    }
+    return NULL;
+}
+static int power_off_available(void) {
+    return find_tool("systemctl") || find_tool("shutdown") || find_tool("poweroff");
+}
+/* Flushes the disks, then asks the system to power off: systemctl, then shutdown, then poweroff. */
+static int power_off_now(void) {
+    static char *const cmds[][4] = {
+        { "systemctl", "poweroff", NULL, NULL },
+        { "shutdown", "-h", "now", NULL },
+        { "poweroff", NULL, NULL, NULL },
+    };
+    const char *dry = getenv("DISKMEDIC_POWEROFF_DRY_RUN");
+    sync();
+    for (size_t i = 0; i < sizeof(cmds) / sizeof(cmds[0]); i++) {
+        const char *path = find_tool(cmds[i][0]);
+        if (!path) continue;
+        char full[PATH_MAX];
+        snprintf(full, sizeof(full), "%s", path);
+        if (dry && *dry) {                          /* tests: show the command instead of running it */
+            fprintf(stderr, "Dry run: %s%s%s%s%s\n", full, cmds[i][1] ? " " : "", cmds[i][1] ? cmds[i][1] : "",
+                    cmds[i][2] ? " " : "", cmds[i][2] ? cmds[i][2] : "");
+            return 0;
+        }
+        fprintf(stderr, "Powering off (%s)…\n", cmds[i][0]);
+        fflush(stdout); fflush(stderr);
+        pid_t pid = fork();
+        if (pid == 0) { execv(full, cmds[i]); _exit(127); }
+        int st = 0;
+        if (pid > 0) while (waitpid(pid, &st, 0) < 0 && errno == EINTR) {}
+        if (pid > 0 && WIFEXITED(st) && WEXITSTATUS(st) == 0) return 0;
+        fprintf(stderr, "%s did not power the computer off.\n", cmds[i][0]);
+    }
+    fprintf(stderr, "%sPower-off failed: the computer stays on (root rights are usually required).%s\n",
+            ui_col(COL_RED), ui_col(COL_RESET));
+    return -1;
+}
+/* Countdown on the normal screen; Enter (on a terminal) or Ctrl+C cancels. */
+static int power_off_countdown(void) {
+    int tty = isatty(STDIN_FILENO);
+    if (tty) tcflush(STDIN_FILENO, TCIFLUSH);      /* keys typed during the operations do not count */
+    fprintf(stderr, "\n%sEvery operation is finished: the computer will power off in %u s.%s\n%s\n",
+            ui_col(COL_YELLOW), shutdown_delay, ui_col(COL_RESET),
+            tty ? "Press Enter or Ctrl+C to cancel." : "Press Ctrl+C to cancel.");
+    struct timespec end, now;
+    clock_gettime(CLOCK_MONOTONIC, &end);
+    end.tv_sec += (time_t)shutdown_delay;
+    for (;;) {
+        clock_gettime(CLOCK_MONOTONIC, &now);
+        double left = elapsed_seconds(&now, &end);
+        if (left <= 0) break;
+        fprintf(stderr, "\rPower-off in %3.0f s… ", ceil(left));
+        fflush(stderr);
+        int wait_ms = (int)((left - floor(left)) * 1000.0);
+        if (wait_ms <= 0) wait_ms = 1000;
+        struct pollfd pfd = { STDIN_FILENO, POLLIN, 0 };
+        int pr = poll(&pfd, tty ? 1 : 0, wait_ms);
+        if (pr > 0 && (pfd.revents & POLLIN)) {
+            char line[64];
+            if (fgets(line, sizeof(line), stdin) || feof(stdin)) {
+                fprintf(stderr, "\nAutomatic power-off cancelled.\n");
+                return 1;
+            }
+            clearerr(stdin);                        /* read interrupted by a signal: keep counting */
+        }
+    }
+    fputc('\n', stderr);
+    return power_off_now();
 }
 
 /* Multi-disk selection, then parallel execution (one process per disk). */
@@ -4041,14 +4141,16 @@ select_disks:
             stop_now = 1; dash_signal = 0;
         } else if (dash_signal == SIGINT) { asking = 1; dash_signal = 0; }
         if (stop_now && running) {
+            shutdown_armed = 0;                 /* stopped on purpose: no automatic power-off */
             if (operation == 6) notice = "Secure Erase cannot be interrupted: the disk runs the command itself.";
             else for (size_t k = 0; k < njobs; k++) if (jobs[k].state == JOB_RUNNING) kill(jobs[k].pid, SIGTERM);
         }
         /* The final screen and the interruption question are always shown on the dashboard. */
         if (!running || asking) view = -1;
-        const char *footer = !running ? "Done — press any key to show the reports and the summary"
+        const char *footer = !running ? (shutdown_armed ? "Done — power-off countdown follows the summary"
+                                                        : "Done — press any key to show the reports and the summary")
                            : asking ? "Interrupt all running operations? y = yes, any other key = no"
-                           : notice ? notice : "↑/↓ choose a disk · Enter view its log · q interrupt all operations";
+                           : notice ? notice : "↑/↓ choose a disk · Enter view its log · s power off when done · q interrupt all";
         if (draw && view >= 0) {
             /* Live log of one disk; the operations go on meanwhile. */
             const job_t *j = &jobs[view];
@@ -4076,7 +4178,9 @@ select_disks:
                     if (operation == 6) notice = "Secure Erase cannot be interrupted: the disk runs the command itself.";
                     else {
                         for (size_t k = 0; k < njobs; k++) if (jobs[k].state == JOB_RUNNING) kill(jobs[k].pid, SIGTERM);
-                        notice = "Interruption requested…";
+                        notice = shutdown_armed ? "Interruption requested… (automatic power-off cancelled)"
+                                                : "Interruption requested…";
+                        shutdown_armed = 0;
                     }
                 }
             } else if (ch == 3) asking = 1;
@@ -4084,6 +4188,15 @@ select_disks:
                 if (ch == 'q' || ch == 'Q' || ch == KEY_ESC || ch == '\r' || ch == '\n') view = -1;
                 else pager_key(ch, &vtop, &vfollow);
             } else if (ch == 'q' || ch == 'Q') asking = 1;
+            else if (ch == 's' || ch == 'S') {
+                if (!shutdown_armed && !power_off_available())
+                    notice = "Automatic power-off impossible: no systemctl, shutdown or poweroff command found.";
+                else {
+                    shutdown_armed = !shutdown_armed;
+                    notice = shutdown_armed ? "The computer will power off when every operation is finished (s cancels)."
+                                            : "Automatic power-off cancelled.";
+                }
+            }
             else if (ch == KEY_UP || ch == 'k') { if (dsel) dsel--; }
             else if (ch == KEY_DOWN || ch == 'j') { if (dsel + 1 < njobs) dsel++; }
             else if ((ch == '\r' || ch == '\n') && jobs[dsel].status != JR_NOT_STARTED) {
@@ -4091,7 +4204,7 @@ select_disks:
             }
         } else if (pr > 0 && (pfd.revents & (POLLHUP | POLLERR | POLLNVAL))) stdin_dead = 1;
     }
-    if (draw && !stdin_dead) {
+    if (draw && !stdin_dead && !shutdown_armed) {
         unsigned char ch;
         while (read(STDIN_FILENO, &ch, 1) < 0 && errno == EINTR && !dash_signal) {}
     }
@@ -4144,6 +4257,8 @@ select_disks:
             ui_col(n_bad ? COL_RED : n_alert ? COL_YELLOW : COL_GREEN), n_ok, n_alert, n_bad, op_name, logdir, ui_col(COL_RESET));
     munmap(slots, selected_count * sizeof(*slots));
     free(jobs);
+    /* Not after an interruption or a hang-up: the operations did not finish by themselves. */
+    if (shutdown_armed && !hung_up) power_off_countdown();
     return ret;
 }
 
@@ -4152,6 +4267,16 @@ int main(int argc,char **argv) {
     if (argc==2 && (!strcmp(argv[1],"--help") || !strcmp(argv[1],"-h"))) { usage(stdout); return 0; }
     options_t o; if(parse_options(argc,argv,&o)<0) { usage(stderr); return 2; }
     opt_no_color = o.no_color;
+    shutdown_delay = o.shutdown_delay;
+    if (o.shutdown) {
+        if (!power_off_available()) {
+            fprintf(stderr, "--shutdown: no power-off command found (systemctl, shutdown or poweroff).\n");
+            return 1;
+        }
+        if (geteuid() != 0)
+            fprintf(stderr, "Note: --shutdown without root rights; the power-off may be refused.\n");
+        shutdown_armed = 1;
+    }
     if (o.tui && !isatty(STDIN_FILENO)) {
         fprintf(stderr, "TUI mode requires an interactive terminal on stdin.\n\n");
         usage(stderr); return 2;
@@ -4203,5 +4328,7 @@ int main(int argc,char **argv) {
     if(!rc && o.verify) rc=verify_disk(fd,size)<0?1:0;
     if(!rc && o.slow_scan) rc=slow_scan(fd,size,o.slow_factor,o.slow_repair)<0?1:0;
     if(claim>=0) close(claim);
-    close(fd); close_log(); if(log_failed) rc=1; return rc;
+    close(fd); close_log(); if(log_failed) rc=1;
+    if(shutdown_armed) power_off_countdown();
+    return rc;
 }

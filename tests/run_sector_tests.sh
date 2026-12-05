@@ -3,6 +3,8 @@
 # 4Kn (4096/4096), on virtual in-memory SCSI disks (scsi_debug kernel module).
 # Never touches real disks. Needs root and scsi_debug; otherwise: SKIP.
 set -eu
+# Never power the test machine off: --shutdown only prints the command it would run.
+export DISKMEDIC_POWEROFF_DRY_RUN=1
 if [ "$(id -u)" -ne 0 ] || ! modprobe -n scsi_debug 2>/dev/null; then
     echo "SKIP: sector format tests (root + scsi_debug module required)"; exit 0
 fi
@@ -196,9 +198,9 @@ press() { # press <key>: sends a key and waits for the menu to be redrawn
     while [ "$(cursor_frames)" -le "$n" ] && [ "$j" -lt 40 ]; do sleep 0.25; j=$((j + 1)); done
 }
 abort_tui() { echo "$1" >"$T/abort"; printf 'q'; sleep 0.5; printf 'q'; sleep 1; }
-tui_run() { # tui_run <input function>: drives "diskmedic --tui" in a pseudo-terminal
+tui_run() { # tui_run <input function> [extra options]: drives "diskmedic --tui" in a pseudo-terminal
     : >"$T/ts"; rm -f "$T/abort"
-    "$1" | (cd "$T/par" && timeout -k 5 300 script -qfec "stty rows 30 cols 90; $BIN --tui" /dev/null) >"$T/ts" 2>&1 || true
+    "$1" | (cd "$T/par" && timeout -k 5 300 script -qfec "stty rows 30 cols 90; $BIN --tui ${2:-}" /dev/null) >"$T/ts" 2>&1 || true
     cp "$T/ts" "$T/err"
     if [ -e "$T/abort" ]; then fail "selection aborted for safety: $(cat "$T/abort")"; fi
 }
@@ -217,6 +219,7 @@ select_disks() { # selects only the scsi_debug disks, confirms, then waits for t
     printf '\r'; wait_screen "CHOOSE THE OPERATION" 60
 }
 keys_verify() { select_disks || return 0; printf '2'; wait_screen 'press any key' 400; printf 'x'; sleep 1; }
+keys_verify_poweroff() { select_disks || return 0; printf '2'; wait_screen 'Dry run' 400; sleep 1; }
 keys_zero_trim() {
     select_disks || return 0
     printf '5'; wait_screen 'TRIM on these SSDs' 60
@@ -247,6 +250,14 @@ if command -v script >/dev/null 2>&1 && command -v timeout >/dev/null 2>&1; then
     [ "$(grep -c '^  \[OK\] ' "$T/ts")" -eq 2 ] || fail "2 OK disks expected in the summary"
     [ "$(ls "$T"/par/diskmedic-*/*.log | wc -l)" -eq 2 ] || fail "2 logs expected"
     [ "$(ls "$T"/par/diskmedic-*/*.csv | wc -l)" -eq 2 ] || fail "2 CSV logs expected"
+    # Same run with --shutdown: no key to wait for at the end, summary, then the power-off (dry run).
+    echo "== $FMT (--shutdown: power-off once both disks are done)"
+    rm -rf "$T/par"; mkdir "$T/par"
+    tui_run keys_verify_poweroff "--shutdown-delay 1"
+    grep -q 'Power off when done: ON' "$T/ts" || fail "power-off not shown on the dashboard"
+    [ "$(grep -c '^  \[OK\] ' "$T/ts")" -eq 2 ] || fail "2 OK disks expected before the power-off"
+    grep -q 'will power off in 1 s' "$T/ts" || fail "power-off countdown missing"
+    grep -q 'Dry run: /' "$T/ts" || fail "power-off command not run after the dashboard"
     unload
 
     # Zero-fill requested on 2 SSDs: the menu offers TRIM instead (t), then YES.
