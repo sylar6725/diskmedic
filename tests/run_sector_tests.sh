@@ -218,11 +218,41 @@ select_disks() { # selects only the scsi_debug disks, confirms, then waits for t
     esac
     printf '\r'; wait_screen "CHOOSE THE OPERATION" 60
 }
-keys_verify() { select_disks || return 0; printf '2'; wait_screen 'press any key' 400; printf 'x'; sleep 1; }
-keys_verify_poweroff() { select_disks || return 0; printf '2'; wait_screen 'Dry run' 400; sleep 1; }
+run_task() { # run_task <operation key>: gives the selection its operation (task 1), then runs the plan
+    printf "$1"; wait_screen 'New task 1' 60; printf 'r'
+}
+keys_verify() { select_disks || return 0; run_task 2; wait_screen 'press any key' 400; printf 'x'; sleep 1; }
+keys_verify_poweroff() { select_disks || return 0; run_task 2; wait_screen 'Dry run' 400; sleep 1; }
+# Two tasks at once: the first scsi_debug disk gets a verification, the other one a slow scan.
+select_free_disk() { # selects the first scsi_debug disk in no task yet, then opens the operation menu
+    total=$(ls /sys/block | grep -cE '^(sd|hd|vd)[a-z]+$|^nvme[0-9]+n[0-9]+$')
+    k=0; while [ "$k" -lt "$total" ]; do press '\033[A'; k=$((k + 1)); done
+    k=0; picked=0
+    while [ "$k" -lt "$total" ]; do
+        if [ "$picked" -eq 0 ]; then
+            case $(grep -a '> \[.\] /dev/' "$T/ts" | tail -1) in *'[ ] /dev/'*scsi_debug*) press ' '; picked=1 ;; esac
+        fi
+        press '\033[B'; k=$((k + 1))
+    done
+    case $(grep -a 'Selected: ' "$T/ts" | tail -1) in
+        *"Selected: 1 /"*) ;;
+        *) abort_tui "the menu does not show exactly 1 selected disk"; return 1 ;;
+    esac
+    printf '\r'; wait_screen "CHOOSE THE OPERATION" 60
+}
+keys_two_tasks() {
+    wait_screen 'MULTIPLE SELECTION' 60
+    select_free_disk || return 0; printf '2'; wait_screen 'New task 1' 60
+    select_free_disk || return 0; printf '3'; wait_screen 'New task 2' 60
+    case $(grep -a 'Tasks: ' "$T/ts" | tail -1) in
+        *"Tasks: 2 (2 disk(s))"*) ;;
+        *) abort_tui "the plan does not hold 2 tasks on 2 disks"; return 0 ;;
+    esac
+    printf 'r'; wait_screen 'press any key' 400; printf 'x'; sleep 1
+}
 keys_zero_trim() {
     select_disks || return 0
-    printf '5'; wait_screen 'TRIM on these SSDs' 60
+    run_task 5; wait_screen 'TRIM on these SSDs' 60
     if grep -a '^  /dev/.* (' "$T/ts" | grep -av scsi_debug | grep -q .; then
         printf '\r'; echo "a disk other than scsi_debug is in the selection" >"$T/abort"; sleep 1; return 0
     fi
@@ -250,6 +280,14 @@ if command -v script >/dev/null 2>&1 && command -v timeout >/dev/null 2>&1; then
     [ "$(grep -c '^  \[OK\] ' "$T/ts")" -eq 2 ] || fail "2 OK disks expected in the summary"
     [ "$(ls "$T"/par/diskmedic-*/*.log | wc -l)" -eq 2 ] || fail "2 logs expected"
     [ "$(ls "$T"/par/diskmedic-*/*.csv | wc -l)" -eq 2 ] || fail "2 CSV logs expected"
+    echo "== $FMT (2 tasks at once: verification on one disk, slow scan on the other)"
+    rm -rf "$T/par"; mkdir "$T/par"
+    tui_run keys_two_tasks
+    grep -q 'Verification + Slow scan · 2 disk(s) in parallel' "$T/ts" || fail "dashboard of the 2 tasks missing"
+    grep -q 'Running: 2 ' "$T/ts" || fail "the 2 tasks did not run at the same time"
+    [ "$(grep -c '^  \[OK\] .*· Verification' "$T/ts")" -eq 1 ] || fail "1 verification OK expected in the summary"
+    [ "$(grep -c '^  \[OK\] .*· Slow scan' "$T/ts")" -eq 1 ] || fail "1 slow scan OK expected in the summary"
+    [ "$(ls "$T"/par/diskmedic-*/*.log | wc -l)" -eq 2 ] || fail "2 logs expected"
     # Same run with --shutdown: no key to wait for at the end, summary, then the power-off (dry run).
     echo "== $FMT (--shutdown: power-off once both disks are done)"
     rm -rf "$T/par"; mkdir "$T/par"
@@ -305,7 +343,7 @@ if command -v script >/dev/null 2>&1 && command -v timeout >/dev/null 2>&1; then
         sdparm -q --set MRIE=6 --set TEST=1 "$DEV" || fail "sdparm could not enable the failure prediction test mode"
         run "" 4 "$DEV" --smart
         grep -q 'VERDICT: CRITICAL' "$T/out" || fail "CRITICAL verdict missing"
-        keys_smart() { select_disks || return 0; printf '1'; wait_screen 'press any key' 400; printf 'x'; sleep 1; }
+        keys_smart() { select_disks || return 0; run_task 1; wait_screen 'press any key' 400; printf 'x'; sleep 1; }
         rm -rf "$T/par"; mkdir "$T/par"
         NSEL=1; tui_run keys_smart; NSEL=2
         grep -q "^  \[CRITICAL\] *$DEV " "$T/ts" || fail "$DEV not shown as CRITICAL in the summary"

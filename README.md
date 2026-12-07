@@ -74,8 +74,8 @@ Download the archive and `SHA256SUMS` from the [Releases](../../releases/latest)
 
 ```sh
 sha256sum -c SHA256SUMS --ignore-missing   # optional: integrity check
-tar -xzf diskmedic-1.16.0-linux-x86_64.tar.gz
-cd diskmedic-1.16.0-linux-x86_64
+tar -xzf diskmedic-1.17.0-linux-x86_64.tar.gz
+cd diskmedic-1.17.0-linux-x86_64
 sudo ./diskmedic --help
 ```
 
@@ -163,19 +163,23 @@ Only one operation is accepted per run.
 |---|---|
 | ↑ / ↓ (or `k` / `j`), Page Up / Down, Home / End | Move |
 | Space | Select or deselect a disk |
-| `a` | Select or deselect all |
-| Enter | Confirm, then choose the operation: ↑/↓ + Enter, or 1 to 7 directly (7 = TRIM); `q` goes back to the selection |
+| `a` | Select or deselect all the disks that are in no task yet |
+| Enter | Choose the operation of the selected disks: ↑/↓ + Enter, or 1 to 7 directly (7 = TRIM); `q` goes back to the selection. This makes a **task**, and you come back to the list |
+| `r` (or Enter with nothing selected) | Run every task at once |
+| `u` (or Backspace) | Take the disk under the cursor out of its task |
 | `q` | Quit |
 
 Each line shows the disk's model, capacity and type (HDD, SSD, NVMe). A disk marked **IN USE** is mounted or held (swap, LVM, RAID…), so only read-only operations will run on it. **SYSTEM** marks the disk that holds the root filesystem.
 
+**Several tasks at once**: select some disks, press Enter and choose their operation (for example a zero-fill); then select other disks and give them another operation (for example a slow scan), and so on. A disk belongs to one task only: it shows its task number instead of the check box, and the tasks are listed under the disks. Choosing an operation that a task already has adds the disks to that task. Press `r` to run all the tasks: every disk starts at the same time, each with the operation of its task.
+
 While you choose the operation, the selected disks stay on screen with their serial number, capacity and type. They are listed again before a destructive operation.
 
-The selected disks are **processed in parallel**, one process per disk, and followed on a full-screen dashboard:
+The disks of all the tasks are **processed in parallel**, one process per disk (when there are several tasks, each line of the dashboard also shows the disk's operation), and followed on a full-screen dashboard:
 
 ```
 ╔════════════════════════════════════════════════════════════════════════════════════════╗
-║DiskMedic 1.16.0 · Slow scan · 3 disk(s) in parallel                            00:00:26║
+║DiskMedic 1.17.0 · Slow scan · 3 disk(s) in parallel                            00:00:26║
 ╠════════════════════════════════════════════════════════════════════════════════════════╣
 ║> /dev/sde · scsi_debug · 209.7 MB                                    RUNNING · 00:00:26║
 ║  Step: Pass 1/2: timing                                                  unreadable: 10║
@@ -210,7 +214,7 @@ In a small window, the display switches to two lines per disk.
 
 - **Following one disk**: ↑/↓ chooses a disk, Enter shows its log full screen and keeps it up to date while the operations go on; `q`, Esc or Enter goes back to the dashboard. The bottom line also gives the time left for the slowest disk.
 - **Power off when done**: `s` turns the automatic power-off on or off at any time (or start with `--shutdown`); the dashboard then shows "Power off when done: ON". Once every disk is finished, the summary and the reports are printed, then a countdown starts (60 s, or `--shutdown-delay`): Enter or Ctrl+C cancels it. The disks are flushed (`sync`), then the computer is powered off with `systemctl poweroff`, or `shutdown -h now`, or `poweroff`. Interrupting the operations cancels the power-off. The reports stay in the log directory.
-- **Interrupting**: `q` or Ctrl+C, then `y` to confirm. The summary shows the step and percentage each disk had reached. A Secure Erase cannot be interrupted, because the disk's firmware runs it.
+- **Interrupting**: `q` or Ctrl+C, then `y` to confirm. The summary shows the step and percentage each disk had reached. A Secure Erase cannot be interrupted, because the disk's firmware runs it; the other tasks are stopped.
 - **Logs**: a `diskmedic-YYYYMMDD-HHMMSS/` directory is created in the current directory (or in `/tmp`). It holds one `sdX.log` per disk, plus an `sdX.csv` for verification and scans. Under `sudo`, the files are given to the calling user.
 - **End**: the normal terminal first shows an `[OK]` / `[FAILED]` / `[INTERRUPTED]` summary, then each disk's report, then a one-line recap. For SMART, a disk whose verdict is not healthy shows as `[WARNING]`, `[CRITICAL]` or `[UNKNOWN]`, and the dashboard counts it as a SMART alert.
 - **Safety**: before a destructive operation, the list of target disks is shown in red, with the model, serial number, capacity and planned operation for each one. If a single one of them is mounted or in use, nothing is started.

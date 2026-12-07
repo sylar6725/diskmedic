@@ -75,8 +75,8 @@ Téléchargez l'archive et `SHA256SUMS` depuis la page [Releases](../../releases
 
 ```sh
 sha256sum -c SHA256SUMS --ignore-missing   # facultatif : contrôle d'intégrité
-tar -xzf diskmedic-1.16.0-linux-x86_64.tar.gz
-cd diskmedic-1.16.0-linux-x86_64
+tar -xzf diskmedic-1.17.0-linux-x86_64.tar.gz
+cd diskmedic-1.17.0-linux-x86_64
 sudo ./diskmedic --help
 ```
 
@@ -164,19 +164,23 @@ Une seule opération est acceptée par invocation.
 |---|---|
 | ↑ / ↓ (ou `k` / `j`), Page préc. / suiv., Début / Fin | Se déplacer |
 | Espace | Sélectionner ou désélectionner un disque |
-| `a` | Tout sélectionner ou tout désélectionner |
-| Entrée | Valider, puis choisir l'opération : ↑/↓ + Entrée, ou directement 1 à 7 (7 = TRIM) ; `q` revient à la sélection |
+| `a` | Sélectionner ou désélectionner tous les disques qui ne sont dans aucune tâche |
+| Entrée | Choisir l'opération des disques sélectionnés : ↑/↓ + Entrée, ou directement 1 à 7 (7 = TRIM) ; `q` revient à la sélection. Cela crée une **tâche**, puis on revient à la liste |
+| `r` (ou Entrée sans sélection) | Lancer toutes les tâches en même temps |
+| `u` (ou Retour arrière) | Retirer le disque sous le curseur de sa tâche |
 | `q` | Quitter |
 
 Chaque ligne indique le modèle, la capacité et le type du disque (HDD, SSD, NVMe). Un disque marqué **IN USE** est monté ou utilisé (swap, LVM, RAID…) : seules les opérations en lecture y seront lancées. **SYSTEM** désigne le disque qui porte le système de fichiers racine.
 
+**Plusieurs tâches à la fois** : sélectionnez des disques, appuyez sur Entrée et choisissez leur opération (par exemple un remplissage de zéros) ; puis sélectionnez d'autres disques et donnez-leur une autre opération (par exemple un scan lent), etc. Un disque n'appartient qu'à une seule tâche : il affiche le numéro de sa tâche à la place de la case à cocher, et les tâches sont listées sous les disques. Choisir une opération qu'une tâche a déjà ajoute les disques à cette tâche. `r` lance toutes les tâches : tous les disques démarrent en même temps, chacun avec l'opération de sa tâche.
+
 Pendant le choix de l'opération, les disques sélectionnés restent affichés avec leur numéro de série, leur capacité et leur type. Ils sont listés à nouveau avant une opération destructive.
 
-Les disques sélectionnés sont **traités en parallèle**, un processus par disque, et suivis sur un tableau de bord plein écran :
+Les disques de toutes les tâches sont **traités en parallèle**, un processus par disque (avec plusieurs tâches, chaque ligne du tableau de bord indique aussi l'opération du disque), et suivis sur un tableau de bord plein écran :
 
 ```
 ╔════════════════════════════════════════════════════════════════════════════════════════╗
-║DiskMedic 1.16.0 · Slow scan · 3 disk(s) in parallel                            00:00:26║
+║DiskMedic 1.17.0 · Slow scan · 3 disk(s) in parallel                            00:00:26║
 ╠════════════════════════════════════════════════════════════════════════════════════════╣
 ║> /dev/sde · scsi_debug · 209.7 MB                                    RUNNING · 00:00:26║
 ║  Step: Pass 1/2: timing                                                  unreadable: 10║
@@ -211,7 +215,7 @@ Si la fenêtre est petite, l'affichage passe à deux lignes par disque.
 
 - **Suivre un disque** : ↑/↓ choisit un disque, Entrée affiche son journal en plein écran et le tient à jour pendant que les opérations continuent ; `q`, Échap ou Entrée revient au tableau de bord. La ligne du bas donne aussi le temps restant pour le disque le plus lent.
 - **Extinction en fin de travail** : `s` active ou désactive l'extinction automatique à tout moment (ou lancez avec `--shutdown`) ; le tableau de bord affiche alors « Power off when done: ON ». Quand tous les disques ont fini, le résumé et les rapports sont affichés, puis un compte à rebours démarre (60 s, ou `--shutdown-delay`) : Entrée ou Ctrl+C l'annule. Les disques sont vidés (`sync`), puis l'ordinateur est éteint avec `systemctl poweroff`, ou `shutdown -h now`, ou `poweroff`. Interrompre les opérations annule l'extinction. Les rapports restent dans le répertoire des journaux.
-- **Interruption** : `q` ou Ctrl+C, puis `y` pour confirmer. Le résumé indique l'étape et le pourcentage atteints par chaque disque. Un Secure Erase ne peut pas être interrompu, car c'est le firmware du disque qui l'exécute.
+- **Interruption** : `q` ou Ctrl+C, puis `y` pour confirmer. Le résumé indique l'étape et le pourcentage atteints par chaque disque. Un Secure Erase ne peut pas être interrompu, car c'est le firmware du disque qui l'exécute ; les autres tâches sont arrêtées.
 - **Journaux** : un dossier `diskmedic-AAAAMMJJ-HHMMSS/` est créé dans le dossier courant (ou dans `/tmp`). Il contient un `sdX.log` par disque, plus un `sdX.csv` pour la vérification et le scan. Sous `sudo`, les fichiers sont attribués à l'utilisateur appelant.
 - **Fin** : le terminal normal affiche d'abord un résumé `[OK]` / `[FAILED]` / `[INTERRUPTED]`, puis le rapport de chaque disque, puis un récapitulatif sur une ligne. Pour SMART, un disque dont le verdict n'est pas sain apparaît en `[WARNING]`, `[CRITICAL]` ou `[UNKNOWN]`, et le tableau de bord le compte comme alerte SMART.
 - **Sécurité** : avant une opération destructive, la liste des disques visés s'affiche en rouge, avec le modèle, le numéro de série, la capacité et l'opération prévue pour chacun. Si un seul d'entre eux est monté ou utilisé, rien n'est lancé.
