@@ -8,13 +8,14 @@ trap 'rm -rf "$TMPDIR_TEST"' EXIT HUP INT TERM
 BIN="$TMPDIR_TEST/diskmedic"
 cc -O2 -Wall -Wextra -Werror -std=c99 "$ROOT/diskmedic.c" -o "$BIN"
 "$BIN" --version >"$TMPDIR_TEST/version.txt"
-grep -q 'DiskMedic 1.16.0' "$TMPDIR_TEST/version.txt"
+grep -q 'DiskMedic 1.17.0' "$TMPDIR_TEST/version.txt"
 "$BIN" --help >"$TMPDIR_TEST/help.txt"
 grep -q -- '--smart' "$TMPDIR_TEST/help.txt"
 grep -q -- '--secure-erase' "$TMPDIR_TEST/help.txt"
 grep -q -- '--trim' "$TMPDIR_TEST/help.txt"
 grep -q -- '--force' "$TMPDIR_TEST/help.txt"
-grep -q 'Space select.*Enter start.*q quit' "$TMPDIR_TEST/help.txt"
+grep -q 'Space select.*Enter choose the' "$TMPDIR_TEST/help.txt"
+grep -q 'r (or Enter with nothing selected)' "$TMPDIR_TEST/help.txt"
 grep -q -- '--shutdown-delay' "$TMPDIR_TEST/help.txt"
 
 expect_status() {

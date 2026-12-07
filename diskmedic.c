@@ -30,7 +30,7 @@
 #include <sys/mman.h>
 #include <sys/wait.h>
 
-#define DISKMEDIC_VERSION "1.16.0"
+#define DISKMEDIC_VERSION "1.17.0"
 #define BUF_SIZE (1024U * 1024U)
 #define ATA_TIMEOUT_MS (24U * 60U * 60U * 1000U)
 #define ATA_IDENTIFY 0xEC
@@ -307,7 +307,10 @@ static void usage(FILE *f) {
         "  --help, -h          Shows this help\n"
         "  --version           Shows the version\n\n"
         "Interactive interface (TUI):\n"
-        "  Selection: ↑/↓ move, Space select, a select all, Enter start, q quit\n"
+        "  Selection: ↑/↓ move, Space select, a select all, Enter choose the\n"
+        "             operation of the selected disks (a task), then select other\n"
+        "             disks for another task; r (or Enter with nothing selected)\n"
+        "             runs every task at once, u removes a disk from its task, q quit\n"
         "  Menus: ↑/↓ + Enter, or 1-7 directly; q goes back\n"
         "  Dashboard: ↑/↓ choose a disk, Enter view its live log, s power off when\n"
         "             all is done (on/off), q interrupt all\n"
@@ -3612,7 +3615,9 @@ static void dash_draw(const job_t *jobs, size_t njobs, const worker_slot_t *slot
     char left[PATH_MAX + 512], right[160], el[32];
     size_t running = 0, ok = 0, bad = 0, alerts = 0;
     double eta_all = -1.0;                  /* time left for the slowest disk with a measure */
+    int multi_op = 0;                       /* several tasks: each disk shows its operation */
     for (size_t k = 0; k < njobs; k++) {
+        if (jobs[k].op != jobs[0].op) multi_op = 1;
         if (jobs[k].state == JOB_RUNNING) {
             worker_slot_t w;
             worker_snapshot(&slots[k], &w);
@@ -3656,8 +3661,8 @@ static void dash_draw(const job_t *jobs, size_t njobs, const worker_slot_t *slot
         badtxt[0] = '\0';
         if (w.bad) snprintf(badtxt, sizeof(badtxt), "unreadable: %" PRIu64, w.bad);
         if (full && k) print_tui_rule('M', 'M');
-        snprintf(left, sizeof(left), "%s%c %s · %.255s · %s%s", k == sel ? COL_REV : "", k == sel ? '>' : ' ',
-                 j->dev, d->model, sz, k == sel ? COL_RESET : "");
+        snprintf(left, sizeof(left), "%s%c %s · %.255s · %s%s%s%s", k == sel ? COL_REV : "", k == sel ? '>' : ' ',
+                 j->dev, d->model, sz, multi_op ? " · " : "", multi_op ? op_label(j->op) : "", k == sel ? COL_RESET : "");
         if (full || !has_prog) snprintf(right, sizeof(right), "%s · %s", label, el);
         else snprintf(right, sizeof(right), "%s %s %% · %s", label, pcts, el);
         print_tui_line_lr(left, right, color);
@@ -3822,10 +3827,69 @@ static int power_off_countdown(void) {
     return power_off_now();
 }
 
-/* Multi-disk selection, then parallel execution (one process per disk). */
+/* Stops the running operations, except Secure Erase (the disk's firmware runs it); 1 if one goes on. */
+static int dash_interrupt(const job_t *jobs, size_t njobs) {
+    int erase = 0;
+    for (size_t k = 0; k < njobs; k++) {
+        if (jobs[k].state != JOB_RUNNING) continue;
+        if (jobs[k].op == 6) erase = 1;
+        else kill(jobs[k].pid, SIGTERM);
+    }
+    return erase;
+}
+
+/*
+ * Task plan of the multi-disk menu: each task is one operation on a set of disks,
+ * and a disk belongs to at most one task. Every task runs at the same time.
+ */
+typedef struct {
+    int task[MAX_DISKS];                /* 0 = no task, otherwise the task number (1-based) */
+    int op[MAX_DISKS + 1];              /* operation of each task */
+    size_t n;                           /* number of tasks */
+} task_plan_t;
+static size_t plan_task_disks(const task_plan_t *p, size_t count, int t) {
+    size_t n = 0;
+    for (size_t i = 0; i < count; i++) n += p->task[i] == t;
+    return n;
+}
+/* Takes a disk out of its task; an empty task is removed and the next ones are renumbered. */
+static void plan_unassign(task_plan_t *p, size_t count, size_t disk) {
+    int t = p->task[disk];
+    if (!t) return;
+    p->task[disk] = 0;
+    if (plan_task_disks(p, count, t)) return;
+    for (size_t k = (size_t)t; k < p->n; k++) p->op[k] = p->op[k + 1];
+    for (size_t i = 0; i < count; i++) if (p->task[i] > t) p->task[i]--;
+    p->n--;
+}
+/* Gives the selected disks an operation: added to the task that already runs it, or a new task. */
+static int plan_assign(task_plan_t *p, size_t count, const unsigned char *selected, int op) {
+    int t = 0;
+    for (size_t k = 1; k <= p->n; k++) if (p->op[k] == op) { t = (int)k; break; }
+    if (!t) { t = (int)++p->n; p->op[t] = op; }
+    for (size_t i = 0; i < count; i++) if (selected[i]) p->task[i] = t;
+    return t;
+}
+/* "sdb, sdc, sdd" for the disks of a task. */
+static void plan_task_names(const task_plan_t *p, size_t count, int t, char *out, size_t n) {
+    size_t o = 0;
+    out[0] = '\0';
+    for (size_t i = 0; i < count && o + 1 < n; i++) {
+        if (p->task[i] != t) continue;
+        int w = snprintf(out + o, n - o, "%s%.64s", o ? ", " : "", tui_disks[i].name);
+        if (w < 0) break;
+        o += (size_t)w;
+    }
+}
+
+/* Multi-disk selection and task plan, then parallel execution (one process per disk). */
 static int tui_multi(void) {
     size_t count = scan_disks(tui_disks), cursor = 0, selected_count = 0;
     unsigned char selected[MAX_DISKS] = {0};
+    static task_plan_t plan;
+    memset(&plan, 0, sizeof(plan));
+    char notice_buf[PATH_MAX + 256];
+    const char *sel_notice = NULL;
     struct termios saved, raw;
     int ret = 0;
     if (!count) {
@@ -3848,112 +3912,182 @@ static int tui_multi(void) {
     ui_tui = 1;
     ui_begin();
     size_t first = 0, vis = 8;
-    int operation = 0, op_cursor = 0;
-select_disks:
+    int op_cursor = 0;
     for (;;) {
-        char row[PATH_MAX + 256], cap[80], attr[32];
-        /* The list uses the whole height: 10 fixed lines (+1 for the legend). */
-        unsigned rows = terminal_rows(), fixed = 10U + (unsigned)any_badge;
-        vis = rows > fixed + 1 ? rows - fixed : 1;
-        if (cursor < first) first = cursor;
-        if (cursor >= first + vis) first = cursor - vis + 1;
-        if (first + vis > count) first = count > vis ? count - vis : 0;
-        size_t last = first + vis < count ? first + vis : count;
-        unsigned cols = terminal_columns(), inner = cols > 2 ? cols - 2 : 1;
-        int mw = (int)inner - 55;
-        if (mw < 10) mw = 10;
-        fputs("\033[H", stderr);
-        print_tui_rule('T', 'T');
-        snprintf(row, sizeof(row), "DiskMedic %s · MULTIPLE SELECTION", DISKMEDIC_VERSION);
-        print_tui_line(row);
-        print_tui_rule('M', 'M');
-        print_tui_line("↑/↓ move | Space select | a select all | Enter start | q quit");
-        if (first) snprintf(row, sizeof(row), "  ↑ %zu more above", first); else row[0] = '\0';
-        print_tui_line_attr(row, ui_col(COL_DIM));
-        for (size_t i = first; i < last; i++) {
-            const disk_info_t *d = &tui_disks[i];
-            fmt_capacity(cap, sizeof(cap), d->bytes);
-            snprintf(row, sizeof(row), "%c [%c] /dev/%-8s %-*.*s %-22s %-4s %s",
-                     i == cursor ? '>' : ' ', selected[i] ? 'x' : ' ', d->name,
-                     mw, mw, d->model, cap, d->kind, disk_badge(d));
-            snprintf(attr, sizeof(attr), "%s%s", i == cursor ? COL_REV : "",
-                     d->system_disk ? ui_col(COL_RED) : d->in_use ? ui_col(COL_YELLOW) : "");
-            print_tui_line_attr(row, attr);
+        /* ----- Disk list and task plan ----- */
+        int run_plan = 0;
+        for (;;) {
+            char row[PATH_MAX + 256], cap[80], attr[32], task_txt[64];
+            /* At most 5 lines for the tasks (4 + "… more" beyond that), at least one line of help. */
+            unsigned task_lines = plan.n ? (plan.n <= 5 ? (unsigned)plan.n : 5U) : 1U;
+            /* The list uses the whole height: 10 fixed lines (+ the tasks, + 1 for the legend). */
+            unsigned rows = terminal_rows(), fixed = 10U + task_lines + (unsigned)any_badge;
+            vis = rows > fixed + 1 ? rows - fixed : 1;
+            if (cursor < first) first = cursor;
+            if (cursor >= first + vis) first = cursor - vis + 1;
+            if (first + vis > count) first = count > vis ? count - vis : 0;
+            size_t last = first + vis < count ? first + vis : count;
+            unsigned cols = terminal_columns(), inner = cols > 2 ? cols - 2 : 1;
+            int mw = (int)inner - 55 - (plan.n ? 24 : 0);
+            if (mw < 10) mw = 10;
+            fputs("\033[H", stderr);
+            print_tui_rule('T', 'T');
+            snprintf(row, sizeof(row), "DiskMedic %s · MULTIPLE SELECTION", DISKMEDIC_VERSION);
+            print_tui_line(row);
+            print_tui_rule('M', 'M');
+            if (sel_notice) print_tui_line_attr(sel_notice, ui_col(COL_YELLOW));   /* until the next key */
+            else if (plan.n)
+                print_tui_line("Space select | Enter operation for the selection (none: run) | r run | u remove | q quit");
+            else print_tui_line("↑/↓ move | Space select | a select all | Enter choose the operation | q quit");
+            if (first) snprintf(row, sizeof(row), "  ↑ %zu more above", first); else row[0] = '\0';
+            print_tui_line_attr(row, ui_col(COL_DIM));
+            for (size_t i = first; i < last; i++) {
+                const disk_info_t *d = &tui_disks[i];
+                int t = plan.task[i];
+                fmt_capacity(cap, sizeof(cap), d->bytes);
+                /* A disk in a task shows its task number instead of the check box. */
+                char mark = t ? (t <= 9 ? (char)('0' + t) : '#') : selected[i] ? 'x' : ' ';
+                task_txt[0] = '\0';
+                if (t) snprintf(task_txt, sizeof(task_txt), "→ %d: %s", t, op_label(plan.op[t]));
+                snprintf(row, sizeof(row), "%c [%c] /dev/%-8s %-*.*s %-22s %-4s %-6s %s",
+                         i == cursor ? '>' : ' ', mark, d->name,
+                         mw, mw, d->model, cap, d->kind, disk_badge(d), task_txt);
+                snprintf(attr, sizeof(attr), "%s%s", i == cursor ? COL_REV : "",
+                         d->system_disk ? ui_col(COL_RED) : d->in_use ? ui_col(COL_YELLOW) :
+                         t ? ui_col(op_mutates(plan.op[t]) ? COL_RED : COL_CYAN) : "");
+                print_tui_line_attr(row, attr);
+            }
+            if (last < count) snprintf(row, sizeof(row), "  ↓ %zu more below", count - last); else row[0] = '\0';
+            print_tui_line_attr(row, ui_col(COL_DIM));
+            print_tui_rule('M', 'M');
+            size_t assigned = 0;
+            for (size_t i = 0; i < count; i++) assigned += plan.task[i] != 0;
+            snprintf(row, sizeof(row), "Selected: %zu / %zu · Tasks: %zu (%zu disk(s))", selected_count, count, plan.n, assigned);
+            print_tui_line(row);
+            sel_notice = NULL;
+            if (!plan.n)
+                print_tui_line_attr("Select disks, then Enter to give them an operation; then other disks for another task.",
+                                    ui_col(COL_DIM));
+            for (size_t k = 1; k <= plan.n && k <= task_lines; k++) {
+                if (k == task_lines && plan.n > task_lines) {
+                    snprintf(row, sizeof(row), "… and %zu more task(s): enlarge the window to see them", plan.n - task_lines + 1);
+                    print_tui_line(row);
+                    break;
+                }
+                char names[1024];
+                plan_task_names(&plan, count, (int)k, names, sizeof(names));
+                snprintf(row, sizeof(row), "Task %zu · %s · %zu disk(s): %s", k, op_label(plan.op[k]),
+                         plan_task_disks(&plan, count, (int)k), names);
+                print_tui_line_attr(row, ui_col(op_mutates(plan.op[k]) ? COL_RED : COL_CYAN));
+            }
+            if (any_badge)
+                print_tui_line_attr("IN USE = mounted or held (swap, LVM, RAID…): read-only operations only · "
+                                    "SYSTEM = holds the root filesystem", ui_col(COL_DIM));
+            print_tui_rule('B', 'B');
+            fputs("\033[J", stderr);
+            fflush(stderr);
+            int c = read_key();
+            if (c == 'q' || c == 'Q' || c == EOF) {
+                tcsetattr(STDIN_FILENO, TCSANOW, &saved); ui_end(); return 0;
+            }
+            if (c == KEY_UP || c == 'k') { if (cursor > 0) cursor--; }
+            else if (c == KEY_DOWN || c == 'j') { if (cursor + 1 < count) cursor++; }
+            else if (c == KEY_HOME) cursor = 0;
+            else if (c == KEY_END) cursor = count - 1;
+            else if (c == KEY_PGUP) cursor = cursor > vis ? cursor - vis : 0;
+            else if (c == KEY_PGDN) cursor = cursor + vis < count ? cursor + vis : count - 1;
+            else if (c == ' ' || c == 'x' || c == 'X') {
+                if (plan.task[cursor]) {
+                    snprintf(notice_buf, sizeof(notice_buf), "/dev/%.64s is in task %d: u removes it",
+                             tui_disks[cursor].name, plan.task[cursor]);
+                    sel_notice = notice_buf;
+                } else {
+                    selected[cursor] = (unsigned char)!selected[cursor];
+                    selected_count += selected[cursor] ? 1 : (size_t)-1;
+                }
+            } else if (c == 'a' || c == 'A') {
+                /* All the disks that are not in a task yet. */
+                size_t free_disks = count - assigned;
+                int all = selected_count != free_disks;
+                for (size_t i = 0; i < count; i++) selected[i] = (unsigned char)(all && !plan.task[i]);
+                selected_count = all ? free_disks : 0;
+            } else if (c == 'u' || c == 'U' || c == 127 || c == 8) {
+                if (plan.task[cursor]) {
+                    plan_unassign(&plan, count, cursor);
+                    snprintf(notice_buf, sizeof(notice_buf), "/dev/%.64s removed from its task", tui_disks[cursor].name);
+                    sel_notice = notice_buf;
+                }
+            } else if (c == 'r' || c == 'R') {
+                if (plan.n) { run_plan = 1; break; }
+                sel_notice = "No task to run: select disks, then Enter";
+            } else if (c == '\r' || c == '\n') {
+                if (selected_count) break;
+                if (plan.n) { run_plan = 1; break; }
+            }
         }
-        if (last < count) snprintf(row, sizeof(row), "  ↓ %zu more below", count - last); else row[0] = '\0';
-        print_tui_line_attr(row, ui_col(COL_DIM));
-        print_tui_rule('M', 'M');
-        snprintf(row, sizeof(row), "Selected: %zu / %zu", selected_count, count);
-        print_tui_line(row);
-        if (any_badge)
-            print_tui_line_attr("IN USE = mounted or held (swap, LVM, RAID…): read-only operations only · "
-                                "SYSTEM = holds the root filesystem", ui_col(COL_DIM));
-        print_tui_rule('B', 'B');
-        fputs("\033[J", stderr);
-        fflush(stderr);
-        int c = read_key();
-        if (c == 'q' || c == 'Q' || c == EOF) {
-            tcsetattr(STDIN_FILENO, TCSANOW, &saved); ui_end(); return 0;
-        }
-        if (c == KEY_UP || c == 'k') { if (cursor > 0) cursor--; }
-        else if (c == KEY_DOWN || c == 'j') { if (cursor + 1 < count) cursor++; }
-        else if (c == KEY_HOME) cursor = 0;
-        else if (c == KEY_END) cursor = count - 1;
-        else if (c == KEY_PGUP) cursor = cursor > vis ? cursor - vis : 0;
-        else if (c == KEY_PGDN) cursor = cursor + vis < count ? cursor + vis : count - 1;
-        else if (c == ' ' || c == 'x' || c == 'X') {
-            selected[cursor] = (unsigned char)!selected[cursor];
-            selected_count = 0;
-            for (size_t i = 0; i < count; i++) selected_count += selected[i] != 0;
-        } else if (c == 'a' || c == 'A') {
-            int all = selected_count != count;
-            for (size_t i = 0; i < count; i++) selected[i] = (unsigned char)all;
-            selected_count = all ? count : 0;
-        } else if (c == '\r' || c == '\n') {
-            if (!selected_count) continue;
-            break;
-        }
-    }
+        if (run_plan) break;
 
-    for (;;) {
-        fputs("\033[H", stderr);
-        print_tui_rule('T', 'T');
-        print_tui_line("CHOOSE THE OPERATION");
-        print_tui_rule('M', 'M');
-        /* The selected disks stay in view while the operation is chosen. */
-        unsigned rows = terminal_rows(), fixed = 3 + 1 + OP_MENU_LINES + 1 + 1;
-        print_selected_block(selected, count, selected_count, rows > fixed + 2 ? rows - fixed - 1 : 1);
-        print_tui_rule('M', 'M');
-        op_menu_draw(op_items_base, op_cursor, "↑/↓ move · Enter or 1-7 run · q back to the selection");
-        print_tui_rule('B', 'B'); fputs("\033[J", stderr); fflush(stderr);
-        int c = read_key();
-        if (c == EOF) { tcsetattr(STDIN_FILENO, TCSANOW, &saved); ui_end(); return 0; }
-        if (c == 'q' || c == 'Q' || c == KEY_ESC) goto select_disks;
-        c = op_menu_key(op_items_base, &op_cursor, c);
-        if (c >= '1' && c <= '7') { operation = c - '0'; break; }
+        /* ----- Operation for the selected disks ----- */
+        int chosen = 0;
+        for (;;) {
+            char title[96];
+            fputs("\033[H", stderr);
+            print_tui_rule('T', 'T');
+            snprintf(title, sizeof(title), "CHOOSE THE OPERATION · %zu disk(s)", selected_count);
+            print_tui_line(title);
+            print_tui_rule('M', 'M');
+            /* The selected disks stay in view while the operation is chosen. */
+            unsigned rows = terminal_rows(), fixed = 3 + 1 + OP_MENU_LINES + 1 + 1;
+            print_selected_block(selected, count, selected_count, rows > fixed + 2 ? rows - fixed - 1 : 1);
+            print_tui_rule('M', 'M');
+            op_menu_draw(op_items_base, op_cursor, "↑/↓ move · Enter or 1-7 choose · q back to the selection");
+            print_tui_rule('B', 'B'); fputs("\033[J", stderr); fflush(stderr);
+            int c = read_key();
+            if (c == EOF) { tcsetattr(STDIN_FILENO, TCSANOW, &saved); ui_end(); return 0; }
+            if (c == 'q' || c == 'Q' || c == KEY_ESC) break;
+            c = op_menu_key(op_items_base, &op_cursor, c);
+            if (c >= '1' && c <= '7') { chosen = c - '0'; break; }
+        }
+        if (!chosen) continue;
+        size_t before = plan.n;
+        int t = plan_assign(&plan, count, selected, chosen);
+        snprintf(notice_buf, sizeof(notice_buf), "%s task %d (%s): r runs, or select other disks",
+                 plan.n > before ? "New" : "Added to", t, op_label(chosen));
+        sel_notice = notice_buf;
+        memset(selected, 0, sizeof(selected));
+        selected_count = 0;
     }
     tcsetattr(STDIN_FILENO, TCSANOW, &saved);
     ui_end();
     ui_tui = 0;
 
-    /* Operation per disk: on SSDs, TRIM instead of zeros, scan only instead of repair. */
+    /* The disks of the plan, each with the operation of its task. */
     int disk_op[MAX_DISKS];
-    for (size_t i = 0; i < MAX_DISKS; i++) disk_op[i] = operation;
-    /* Destructive choice: the selected disks are listed again on the normal screen. */
-    if (op_mutates(operation)) {
+    selected_count = 0;
+    for (size_t i = 0; i < count; i++) {
+        selected[i] = plan.task[i] != 0;
+        disk_op[i] = selected[i] ? plan.op[plan.task[i]] : 0;
+        selected_count += selected[i];
+    }
+    /* Destructive choice: the disks are listed again on the normal screen. */
+    int any_mutation = 0;
+    for (size_t i = 0; i < count; i++) any_mutation |= selected[i] && op_mutates(disk_op[i]);
+    if (any_mutation) {
         fprintf(stderr, "\nSelected disks (%zu):\n", selected_count);
         for (size_t i = 0; i < count; i++) {
             if (!selected[i]) continue;
             char sum[1200];
             disk_summary(&tui_disks[i], sum, sizeof(sum));
-            fprintf(stderr, "  /dev/%s — %s\n", tui_disks[i].name, sum);
+            fprintf(stderr, "  /dev/%s — %s · %s\n", tui_disks[i].name, sum, op_label(disk_op[i]));
         }
     }
-    if (operation == 4 || operation == 5) {
+    /* On SSDs: TRIM instead of zeros, scan only instead of repair (one question per task concerned). */
+    for (int pass = 0; pass < 2; pass++) {
+        int operation = pass ? 4 : 5;
         unsigned char is_ssd[MAX_DISKS] = {0};
         size_t nssd = 0;
         for (size_t i = 0; i < count; i++) {
-            if (!selected[i]) continue;
+            if (!selected[i] || disk_op[i] != operation) continue;
             char dev[PATH_MAX + 128];
             snprintf(dev, sizeof(dev), "/dev/%.255s", tui_disks[i].name);
             int fd = open(dev, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
@@ -3961,41 +4095,47 @@ select_disks:
             media_t m = media_detect(fd);
             close(fd);
             if (m.kind != MEDIA_SSD) continue;
-            if (!nssd) fprintf(stderr, "\nSSDs in the selection:\n");
+            if (!nssd) fprintf(stderr, "\nSSDs in the selection (%s):\n", op_label(operation));
             fprintf(stderr, "  /dev/%s — %s (%s)\n", tui_disks[i].name, tui_disks[i].model, m.why);
             is_ssd[i] = 1; nssd++;
         }
-        if (nssd) {
-            const media_t generic = {MEDIA_SSD, "SSD"};
-            if (operation == 5) {
-                ssd_explain_zero(&generic, 0);
-                fputs("t = TRIM on these SSDs (zeros on the others) | z = zeros everywhere | Enter = cancel: ", stderr);
-            } else {
-                ssd_explain_repair(&generic, 0);
-                fputs("s = slow scan only on these SSDs (repair on the others) | r = repair everywhere | Enter = cancel: ", stderr);
-            }
-            fflush(stderr);
-            char answer[16] = "";
-            if (!fgets(answer, sizeof(answer), stdin)) answer[0] = 0;
-            int a = tolower((unsigned char)answer[0]);
-            if ((operation == 5 && a == 't') || (operation == 4 && a == 's')) {
-                for (size_t i = 0; i < count; i++) if (is_ssd[i]) disk_op[i] = operation == 5 ? 7 : 3;
-            } else if (!((operation == 5 && a == 'z') || (operation == 4 && a == 'r'))) {
-                fprintf(stderr, "No operation started.\n");
-                return 1;
-            }
+        if (!nssd) continue;
+        const media_t generic = {MEDIA_SSD, "SSD"};
+        if (operation == 5) {
+            ssd_explain_zero(&generic, 0);
+            fputs("t = TRIM on these SSDs (zeros on the others) | z = zeros everywhere | Enter = cancel: ", stderr);
+        } else {
+            ssd_explain_repair(&generic, 0);
+            fputs("s = slow scan only on these SSDs (repair on the others) | r = repair everywhere | Enter = cancel: ", stderr);
+        }
+        fflush(stderr);
+        char answer[16] = "";
+        if (!fgets(answer, sizeof(answer), stdin)) answer[0] = 0;
+        int a = tolower((unsigned char)answer[0]);
+        if ((operation == 5 && a == 't') || (operation == 4 && a == 's')) {
+            for (size_t i = 0; i < count; i++) if (is_ssd[i]) disk_op[i] = operation == 5 ? 7 : 3;
+        } else if (!((operation == 5 && a == 'z') || (operation == 4 && a == 'r'))) {
+            fprintf(stderr, "No operation started.\n");
+            return 1;
         }
     }
-    int mutating = 0, other_op = 0;
-    size_t same = 0;
+    /* Title: the operations of the plan, in task order ("Zero-fill + Slow scan"). */
+    int mutating = 0;
+    unsigned char op_used[8] = {0};
     for (size_t i = 0; i < count; i++) {
         if (!selected[i]) continue;
+        op_used[disk_op[i]] = 1;
         if (op_mutates(disk_op[i])) mutating = 1;
-        if (disk_op[i] != operation) other_op = disk_op[i]; else same++;
     }
-    char op_title[64];
-    if (other_op && same) snprintf(op_title, sizeof(op_title), "%s + %s (SSD)", op_label(operation), op_label(other_op));
-    else snprintf(op_title, sizeof(op_title), "%s", op_label(other_op ? other_op : operation));
+    /* Each operation once: those of the tasks first, then those that replaced them on SSDs. */
+    char op_title[256] = "";
+    for (size_t k = 1; k <= plan.n + 7; k++) {
+        int op = k <= plan.n ? plan.op[k] : (int)(k - plan.n);
+        if (!op_used[op]) continue;
+        op_used[op] = 0;
+        size_t l = strlen(op_title);
+        snprintf(op_title + l, sizeof(op_title) - l, "%s%s", l ? " + " : "", op_label(op));
+    }
     const char *op_name = op_title;
 
     int claims[MAX_DISKS];
@@ -4142,8 +4282,7 @@ select_disks:
         } else if (dash_signal == SIGINT) { asking = 1; dash_signal = 0; }
         if (stop_now && running) {
             shutdown_armed = 0;                 /* stopped on purpose: no automatic power-off */
-            if (operation == 6) notice = "Secure Erase cannot be interrupted: the disk runs the command itself.";
-            else for (size_t k = 0; k < njobs; k++) if (jobs[k].state == JOB_RUNNING) kill(jobs[k].pid, SIGTERM);
+            if (dash_interrupt(jobs, njobs)) notice = "Secure Erase cannot be interrupted: the disk runs the command itself.";
         }
         /* The final screen and the interruption question are always shown on the dashboard. */
         if (!running || asking) view = -1;
@@ -4175,13 +4314,14 @@ select_disks:
             else if (asking) {
                 asking = 0;
                 if (ch == 'y' || ch == 'Y') {
-                    if (operation == 6) notice = "Secure Erase cannot be interrupted: the disk runs the command itself.";
-                    else {
-                        for (size_t k = 0; k < njobs; k++) if (jobs[k].state == JOB_RUNNING) kill(jobs[k].pid, SIGTERM);
-                        notice = shutdown_armed ? "Interruption requested… (automatic power-off cancelled)"
-                                                : "Interruption requested…";
-                        shutdown_armed = 0;
-                    }
+                    size_t killed = 0;
+                    for (size_t k = 0; k < njobs; k++) killed += jobs[k].state == JOB_RUNNING && jobs[k].op != 6;
+                    if (dash_interrupt(jobs, njobs))
+                        notice = killed ? "Interruption requested… a Secure Erase cannot be interrupted: it goes on"
+                                        : "Secure Erase cannot be interrupted: the disk runs the command itself.";
+                    else notice = shutdown_armed ? "Interruption requested… (automatic power-off cancelled)"
+                                                 : "Interruption requested…";
+                    if (killed) shutdown_armed = 0;
                 }
             } else if (ch == 3) asking = 1;
             else if (view >= 0) {
@@ -4234,7 +4374,7 @@ select_disks:
         } else if (w.bad) snprintf(extra, sizeof(extra), " · %" PRIu64 " unreadable sector(s)", w.bad);
         fprintf(stderr, "  [%s]%*s %s — %s (%s)%s%s%s\n", label, (int)(12 - utf8_width(label)), "",
                 jobs[k].dev, tui_disks[jobs[k].disk].model, el, extra,
-                jobs[k].op != operation ? " · " : "", jobs[k].op != operation ? op_label(jobs[k].op) : "");
+                " · ", op_label(jobs[k].op));
         if (jobs[k].status != JR_OK) ret = 1;
     }
     fprintf(stderr, "Logs: %s\n", logdir);
