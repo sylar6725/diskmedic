@@ -212,6 +212,7 @@ select_disks() { # selects only the scsi_debug disks, confirms, then waits for t
         case $(grep -a '> \[.\] /dev/' "$T/ts" | tail -1) in *scsi_debug*) press ' ' ;; esac
         press '\033[B'; k=$((k + 1))
     done
+    wait_screen "Selected: ${NSEL:-2} /" 10   # the count is drawn after the cursor line
     case $(grep -a 'Selected: ' "$T/ts" | tail -1) in
         *"Selected: ${NSEL:-2} /"*) ;;
         *) abort_tui "the menu does not show exactly ${NSEL:-2} selected disk(s)"; return 1 ;;
@@ -234,6 +235,7 @@ select_free_disk() { # selects the first scsi_debug disk in no task yet, then op
         fi
         press '\033[B'; k=$((k + 1))
     done
+    sleep 0.5   # let the frame finish: the count is drawn after the cursor line
     case $(grep -a 'Selected: ' "$T/ts" | tail -1) in
         *"Selected: 1 /"*) ;;
         *) abort_tui "the menu does not show exactly 1 selected disk"; return 1 ;;
@@ -244,11 +246,19 @@ keys_two_tasks() {
     wait_screen 'MULTIPLE SELECTION' 60
     select_free_disk || return 0; printf '2'; wait_screen 'New task 1' 60
     select_free_disk || return 0; printf '3'; wait_screen 'New task 2' 60
+    wait_screen 'Tasks: 2 (2 disk(s))' 20   # the notice is drawn before this line in the same frame
     case $(grep -a 'Tasks: ' "$T/ts" | tail -1) in
         *"Tasks: 2 (2 disk(s))"*) ;;
         *) abort_tui "the plan does not hold 2 tasks on 2 disks"; return 0 ;;
     esac
     printf 'r'; wait_screen 'press any key' 400; printf 'x'; sleep 1
+}
+# Slow repair: the number of rounds is chosen with the task; the plan is not run (q quits).
+keys_repair_rounds() {
+    select_disks || return 0
+    printf '4'; wait_screen 'NUMBER OF ROUNDS' 60
+    printf '3'; sleep 0.5; printf '\r'; wait_screen 'New task 1' 60
+    sleep 0.5; printf 'q'; sleep 1
 }
 keys_zero_trim() {
     select_disks || return 0
@@ -288,6 +298,18 @@ if command -v script >/dev/null 2>&1 && command -v timeout >/dev/null 2>&1; then
     [ "$(grep -c '^  \[OK\] .*· Verification' "$T/ts")" -eq 1 ] || fail "1 verification OK expected in the summary"
     [ "$(grep -c '^  \[OK\] .*· Slow scan' "$T/ts")" -eq 1 ] || fail "1 slow scan OK expected in the summary"
     [ "$(ls "$T"/par/diskmedic-*/*.log | wc -l)" -eq 2 ] || fail "2 logs expected"
+    echo "== $FMT (slow repair: number of rounds chosen with the task, plan not run)"
+    rm -rf "$T/par"; mkdir "$T/par"
+    sd_sums() { # md5 of each scsi_debug disk; always succeeds, whatever disk comes last (set -e)
+        for n in $(ls /sys/block); do
+            if grep -q scsi_debug "/sys/block/$n/device/model" 2>/dev/null; then md5sum <"/dev/$n"; fi
+        done
+    }
+    before=$(sd_sums)
+    tui_run keys_repair_rounds
+    grep -q 'SLOW REPAIR · NUMBER OF ROUNDS' "$T/ts" || fail "rounds screen missing after choosing slow repair"
+    grep -q 'Slow-block repair (3 rounds)' "$T/ts" || fail "task does not show the 3 rounds chosen"
+    [ "$before" = "$(sd_sums)" ] || fail "quitting the menu modified the disks"
     # Same run with --shutdown: no key to wait for at the end, summary, then the power-off (dry run).
     echo "== $FMT (--shutdown: power-off once both disks are done)"
     rm -rf "$T/par"; mkdir "$T/par"
