@@ -212,6 +212,7 @@ select_disks() { # selects only the scsi_debug disks, confirms, then waits for t
         case $(grep -a '> \[.\] /dev/' "$T/ts" | tail -1) in *scsi_debug*) press ' ' ;; esac
         press '\033[B'; k=$((k + 1))
     done
+    wait_screen "Selected: ${NSEL:-2} /" 10   # the count is drawn after the cursor line
     case $(grep -a 'Selected: ' "$T/ts" | tail -1) in
         *"Selected: ${NSEL:-2} /"*) ;;
         *) abort_tui "the menu does not show exactly ${NSEL:-2} selected disk(s)"; return 1 ;;
@@ -234,6 +235,7 @@ select_free_disk() { # selects the first scsi_debug disk in no task yet, then op
         fi
         press '\033[B'; k=$((k + 1))
     done
+    sleep 0.5   # let the frame finish: the count is drawn after the cursor line
     case $(grep -a 'Selected: ' "$T/ts" | tail -1) in
         *"Selected: 1 /"*) ;;
         *) abort_tui "the menu does not show exactly 1 selected disk"; return 1 ;;
@@ -244,6 +246,7 @@ keys_two_tasks() {
     wait_screen 'MULTIPLE SELECTION' 60
     select_free_disk || return 0; printf '2'; wait_screen 'New task 1' 60
     select_free_disk || return 0; printf '3'; wait_screen 'New task 2' 60
+    wait_screen 'Tasks: 2 (2 disk(s))' 20   # the notice is drawn before this line in the same frame
     case $(grep -a 'Tasks: ' "$T/ts" | tail -1) in
         *"Tasks: 2 (2 disk(s))"*) ;;
         *) abort_tui "the plan does not hold 2 tasks on 2 disks"; return 0 ;;
