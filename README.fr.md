@@ -130,6 +130,7 @@ Une seule opération est acceptée par invocation.
 | `--slow-factor N` | Seuil de lenteur = médiane × N (défaut : 4, minimum : 1) |
 | `--log FICHIER` | Journal CSV des secteurs défectueux ou lents (`--verify`, `--scan-slow`, `--slow-repair`, `--zero`) |
 | `--slow-repair` | Scan, puis réécriture des seules zones lentes confirmées (destructif) |
+| `--repair-rounds N` | Avec `--slow-repair` : répète la passe 2, la réécriture et le rapport sur les blocs encore lents ou illisibles, jusqu'à N fois (1 à 100 ; arrêt anticipé quand il n'en reste plus). Sans elle, le nombre est demandé après la passe 1 depuis un terminal sans `--shutdown` (défaut : 1) |
 | `--zero` | Écrit des zéros sur tout le disque, puis relit pour vérifier (destructif ; refusé sur SSD) |
 | `--trim` | TRIM du disque entier par tranches de 1 Gio, puis relecture d'échantillons (destructif) |
 | `--secure-erase` | ATA Security Erase (mode *enhanced* si proposé), ou NVMe Sanitize / Format NVM (destructif) |

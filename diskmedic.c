@@ -30,7 +30,7 @@
 #include <sys/mman.h>
 #include <sys/wait.h>
 
-#define DISKMEDIC_VERSION "1.17.0"
+#define DISKMEDIC_VERSION "1.18.0-rc1"
 #define BUF_SIZE (1024U * 1024U)
 #define ATA_TIMEOUT_MS (24U * 60U * 60U * 1000U)
 #define ATA_IDENTIFY 0xEC
@@ -46,6 +46,7 @@
 typedef struct {
     int smart_only, secure_erase, zero, verify, slow_scan, slow_repair, tui, trim, force, no_color, shutdown;
     unsigned shutdown_delay;
+    int repair_rounds;                  /* --repair-rounds N, 0 = not given */
     double slow_factor;
     const char *device;
     const char *log_path;
@@ -91,6 +92,9 @@ static int opt_no_color = 0;
 /* Automatic power-off once every operation is finished (--shutdown, or the s key on the dashboard). */
 static int shutdown_armed = 0;
 static unsigned shutdown_delay = 60;
+/* Repair rounds of --slow-repair: 0 = ask after pass 1 when someone is at the terminal (else 1). */
+#define MAX_REPLAY 100
+static int repair_rounds = 0;
 
 /* Async-signal-safe: leaves the alternate screen and gives back the saved terminal mode. */
 static void term_leave_screen(void) {
@@ -199,14 +203,23 @@ static void wait_any_key(void) {
 }
 
 /* TUI colors (stderr): disabled by --no-color, NO_COLOR, TERM=dumb or a non-terminal stderr. */
-#define COL_RED    "\033[1;31m"
-#define COL_YELLOW "\033[1;33m"
-#define COL_GREEN  "\033[1;32m"
-#define COL_CYAN   "\033[1;36m"
-#define COL_DIM    "\033[2m"
-#define COL_BOLD   "\033[1m"
-#define COL_REV    "\033[7m"
-#define COL_RESET  "\033[0m"
+/* Runtime globals, aliased by the COL_* macros so call sites are unchanged. */
+static const char *color_red = "";
+static const char *color_yellow = "";
+static const char *color_green = "";
+static const char *color_cyan = "";
+static const char *color_dim = "";
+static const char *color_bold = "";
+static const char *color_rev = "";
+static const char *color_reset = "";
+#define COL_RED    color_red
+#define COL_YELLOW color_yellow
+#define COL_GREEN  color_green
+#define COL_CYAN   color_cyan
+#define COL_DIM    color_dim
+#define COL_BOLD   color_bold
+#define COL_REV    color_rev
+#define COL_RESET  color_reset
 static int ui_color_mode = -1;
 static int ui_color_on(void) {
     if (ui_color_mode < 0) {
@@ -214,6 +227,32 @@ static int ui_color_on(void) {
         ui_color_mode = !opt_no_color && isatty(STDERR_FILENO) && !getenv("NO_COLOR") && !(t && !strcmp(t, "dumb"));
     }
     return ui_color_mode;
+}
+static void ui_init_colors(void) {
+    int level = 0;
+    if (ui_color_on()) {
+        const char *ct = getenv("COLORTERM");
+        const char *t = getenv("TERM");
+        if (ct && (strstr(ct, "truecolor") || strstr(ct, "24bit"))) level = 3;
+        else if (t && strstr(t, "256color")) level = 2;
+        else level = 1;
+    }
+    if (level == 0) {
+        color_red = color_yellow = color_green = color_cyan = color_dim = color_bold = color_rev = color_reset = "";
+    } else if (level == 1) {
+        color_red = "\033[1;31m"; color_yellow = "\033[1;33m"; color_green = "\033[1;32m";
+        color_cyan = "\033[1;36m"; color_dim = "\033[2m"; color_bold = "\033[1m";
+        color_rev = "\033[7m"; color_reset = "\033[0m";
+    } else if (level == 2) {
+        color_red = "\033[38;5;196m"; color_yellow = "\033[38;5;220m"; color_green = "\033[38;5;82m";
+        color_cyan = "\033[38;5;51m"; color_dim = "\033[38;5;244m"; color_bold = "\033[1m";
+        color_rev = "\033[7m"; color_reset = "\033[0m";
+    } else {
+        color_red = "\033[38;2;255;0;0m"; color_yellow = "\033[38;2;255;215;0m";
+        color_green = "\033[38;2;95;255;0m"; color_cyan = "\033[38;2;0;255;255m";
+        color_dim = "\033[38;2;128;128;128m"; color_bold = "\033[1m";
+        color_rev = "\033[7m"; color_reset = "\033[0m";
+    }
 }
 static const char *ui_col(const char *seq) { return ui_color_on() ? seq : ""; }
 
@@ -295,6 +334,9 @@ static void usage(FILE *f) {
         "                      Format NVM chosen from the disk's capabilities\n\n"
         "Options:\n"
         "  --slow-factor N     Threshold = median × N (default: 4)\n"
+        "  --repair-rounds N   With --slow-repair: repeat pass 2 + rewrite on the blocks\n"
+        "                      still slow or unreadable, up to N times (1-100); without it,\n"
+        "                      asked after pass 1 at a terminal (default: 1)\n"
         "  --log FILE          CSV log of bad/slow sectors (scan/repair)\n"
         "  --force             With --zero or --slow-repair: run anyway on an SSD\n"
         "  --tui               Interactive menu; without a disk: disks processed in parallel\n"
@@ -315,7 +357,8 @@ static void usage(FILE *f) {
         "  Dashboard: ↑/↓ choose a disk, Enter view its live log, s power off when\n"
         "             all is done (on/off), q interrupt all\n"
         "  Reports and logs: ↑/↓ scroll, q or Esc to close\n"
-        "  PgUp/PgDn and Home/End work in every list\n\n"
+        "  PgUp/PgDn and Home/End work in every list; ? shows the keys of the\n"
+        "  screen; s in the selection sorts by name, size, type or status\n\n"
         "Example: sudo diskmedic /dev/sdX --smart\n", DISKMEDIC_VERSION);
 }
 static int parse_options(int argc, char **argv, options_t *o) {
@@ -344,12 +387,17 @@ static int parse_options(int argc, char **argv, options_t *o) {
             char *end; errno = 0; double v = strtod(argv[++i], &end);
             if (errno || end == argv[i] || *end || !isfinite(v) || v < 1.0 || v > 1000000.0) return -1;
             o->slow_factor = v;
+        } else if (!strcmp(argv[i], "--repair-rounds") && i + 1 < argc) {
+            char *end; errno = 0; unsigned long v = strtoul(argv[++i], &end, 10);
+            if (errno || end == argv[i] || *end || !isdigit((unsigned char)argv[i][0]) || v < 1 || v > MAX_REPLAY) return -1;
+            o->repair_rounds = (int)v;
         } else if (argv[i][0] == '-' || o->device) return -1;
         else o->device = argv[i];
     }
     if (o->device && o->device[0] != '/') return -1;
     if (o->tui) {
-        if (o->log_path || o->smart_only || o->secure_erase || o->zero || o->verify || o->slow_scan || o->trim || o->force) return -1;
+        if (o->log_path || o->smart_only || o->secure_erase || o->zero || o->verify || o->slow_scan || o->trim || o->force ||
+            o->repair_rounds) return -1;
         /* The single-disk menu has no end: power-off only follows the multi-disk dashboard. */
         if (o->shutdown && o->device) return -1;
         return 0;
@@ -362,6 +410,7 @@ static int parse_options(int argc, char **argv, options_t *o) {
     if ((o->smart_only + o->secure_erase + o->zero + o->verify + o->slow_scan + o->trim) != 1) return -1;
     if (o->force && !(o->zero || o->slow_repair)) return -1;
     if (o->slow_repair && !o->slow_scan) return -1;
+    if (o->repair_rounds && !o->slow_repair) return -1;
     if (o->log_path && !(o->verify || o->slow_scan || o->zero)) return -1;
     return 0;
 }
@@ -2472,6 +2521,22 @@ static int slow_scan(int fd, uint64_t size, double factor, int repair) {
     }
     fprintf(stderr, "\n");
     if (!nsample) { fprintf(stderr, "No successful read.\n"); goto out; }
+    /*
+     * Repair rounds: pass 2, location/rewrite, deferred check and report, repeated on the
+     * blocks that are still slow or unreadable. Given by --repair-rounds, or else asked only
+     * when someone is at the terminal: not in a worker of the multi-disk TUI (stdin is
+     * /dev/null) nor before a power-off.
+     */
+    int nreplay = repair_rounds > 0 ? repair_rounds : 1, any_trans = 0;
+    if (repair && !repair_rounds && !shutdown_armed && isatty(STDIN_FILENO)) {
+        fprintf(stderr, "How many times to replay pass 2 (and location/rewrite)? [1]: ");
+        fflush(stderr);
+        char rbuf[32];
+        if (fgets(rbuf, sizeof(rbuf), stdin)) {
+            int v = atoi(rbuf);
+            if (v >= 1) nreplay = v > MAX_REPLAY ? MAX_REPLAY : v;
+        }
+    }
     double median = median_of(sample, nsample);
     free(sample); sample = NULL;
     size_t nlocal = 0;
@@ -2488,263 +2553,289 @@ static int slow_scan(int fd, uint64_t size, double factor, int repair) {
                median, threshold, BLOCK_MIN_EXCESS_MS);
     else printf("Median reference: %.3f ms/block; threshold: %.3f ms (factor %.2f).\n", median, threshold, factor);
 
-    /*
-     * Pass 2: confirmation. With the pass 1 times, only the candidates (slow or unreadable on
-     * pass 1) are read again, each after flushing the disk's cache. When there are so many
-     * candidates that these flushes would cost more than reading the whole disk, or without
-     * the pass 1 times, the whole disk is read again sequentially, as before.
-     */
-    uint64_t ncand1 = 0;
-    if (pass1)
-        for (uint64_t i = 0; i < total; i++)
-            ncand1 += pass1[i] < 0 || (double)pass1[i] > block_threshold(local ? local[i / LOCAL_BLOCKS] : median, factor);
-    const uint64_t evict_cost = (EVICT_BYTES < size / 4 ? EVICT_BYTES : size / 4) + BUF_SIZE;
-    const int targeted = pass1 && ncand1 <= size / evict_cost;
-    const uint64_t npass2 = targeted ? ncand1 : total;
-    if (targeted) fprintf(stderr, "Pass 2/2: confirming %" PRIu64 " candidate block(s)…\n", ncand1);
-    else fprintf(stderr, "Pass 2/2: confirming slow blocks (whole disk)…\n");
-    progress_begin(&progress, "Pass 2/2: confirmation", npass2 * BUF_SIZE);
-    uint64_t done2 = 0;
-    for (uint64_t i = 0; i < total && npass2; i++) {
-        double med_i = local ? local[i / LOCAL_BLOCKS] : median, thr_i = block_threshold(med_i, factor);
-        int failed1 = pass1 && pass1[i] < 0;
-        int slow1 = pass1 && !failed1 && (double)pass1[i] > thr_i;
-        if (targeted && !failed1 && !slow1) continue;
-        uint64_t off = i * (uint64_t)BUF_SIZE;
-        size_t n = (size - off > BUF_SIZE) ? BUF_SIZE : (size_t)(size - off);
-        if (targeted) {
-            /* Isolated re-read: flush the disk's cache, then position the head just after the block. */
-            evict_drive_cache(&io, tmp, size, off);
-            if (off + n + log_sector_size <= size) (void)dio_pread(&io, tmp, log_sector_size, off + n);
+    for (int round = 0; round < nreplay; round++) {
+        /* rc of the previous round stays only if this one is skipped (nothing left to do). */
+        if (round > 0 && pass1) {
+            uint64_t left = 0;
+            for (uint64_t i = 0; i < total; i++)
+                left += pass1[i] < 0 || (double)pass1[i] > block_threshold(local ? local[i / LOCAL_BLOCKS] : median, factor);
+            if (!left) {
+                fprintf(stderr, "\nNo slow or unreadable block left: stopping after round %d/%d.\n", round, nreplay);
+                break;
+            }
         }
-        double ms;
-        if (timed_pread(&io, buf, n, off, &ms) < 0) {
-            ms = -1.0;
-            if (!failed1) {   /* new error: locate and log it (already done on pass 1 otherwise) */
-                errors++;
-                fprintf(stderr, "\nRead error in block %" PRIu64 " (pass 2); checking sector by sector…\n", i);
+        rc = -1;
+        nslow = 0; nzones = 0;
+        if (round > 0) bad_sectors = 0;   /* the report of each round counts its own sectors */
+        if (nreplay > 1) {
+            fprintf(stderr, "\n=== Pass 2 replay %d/%d ===\n", round + 1, nreplay);
+            printf("Round %d/%d%s:\n", round + 1, nreplay, round ? " (pass 1 times = previous round)" : "");
+        }
+        /*
+         * Pass 2: confirmation. With the pass 1 times, only the candidates (slow or unreadable on
+         * pass 1) are read again, each after flushing the disk's cache. When there are so many
+         * candidates that these flushes would cost more than reading the whole disk, or without
+         * the pass 1 times, the whole disk is read again sequentially, as before.
+         */
+        uint64_t ncand1 = 0;
+        if (pass1)
+            for (uint64_t i = 0; i < total; i++)
+                ncand1 += pass1[i] < 0 || (double)pass1[i] > block_threshold(local ? local[i / LOCAL_BLOCKS] : median, factor);
+        const uint64_t evict_cost = (EVICT_BYTES < size / 4 ? EVICT_BYTES : size / 4) + BUF_SIZE;
+        const int targeted = pass1 && ncand1 <= size / evict_cost;
+        const uint64_t npass2 = targeted ? ncand1 : total;
+        if (targeted) fprintf(stderr, "Pass 2/2: confirming %" PRIu64 " candidate block(s)…\n", ncand1);
+        else fprintf(stderr, "Pass 2/2: confirming slow blocks (whole disk)…\n");
+        progress_begin(&progress, "Pass 2/2: confirmation", npass2 * BUF_SIZE);
+        uint64_t done2 = 0;
+        for (uint64_t i = 0; i < total && npass2; i++) {
+            double med_i = local ? local[i / LOCAL_BLOCKS] : median, thr_i = block_threshold(med_i, factor);
+            int failed1 = pass1 && pass1[i] < 0;
+            int slow1 = pass1 && !failed1 && (double)pass1[i] > thr_i;
+            if (targeted && !failed1 && !slow1) continue;
+            uint64_t off = i * (uint64_t)BUF_SIZE;
+            size_t n = (size - off > BUF_SIZE) ? BUF_SIZE : (size_t)(size - off);
+            if (targeted) {
+                /* Isolated re-read: flush the disk's cache, then position the head just after the block. */
+                evict_drive_cache(&io, tmp, size, off);
+                if (off + n + log_sector_size <= size) (void)dio_pread(&io, tmp, log_sector_size, off + n);
+            }
+            double ms;
+            if (timed_pread(&io, buf, n, off, &ms) < 0) {
+                ms = -1.0;
+                if (!failed1) {   /* new error: locate and log it (already done on pass 1 otherwise) */
+                    errors++;
+                    fprintf(stderr, "\nRead error in block %" PRIu64 " (pass 2); checking sector by sector…\n", i);
+                    uint64_t bad = read_sectors(&io, buf, n, off, op, repair ? "PENDING" : "NONE", 1, NULL);
+                    if (bad == UINT64_MAX) goto out;
+                    bad_sectors += bad;
+                }
+            }
+            int slow2 = ms > thr_i;
+            if (ms < 0 || slow2 || failed1 || slow1) {
+                double ms1 = pass1 ? (double)pass1[i] : -2.0;
+                int status = ms < 0 ? SB_UNREADABLE : failed1 ? SB_TRANSIENT
+                           : (slow2 && (!pass1 || slow1)) ? SB_CONFIRMED : SB_INTERMITTENT;
+                slow_block_t sb = {.index = i, .ms = ms, .ms1 = ms1, .med = med_i, .status = status};
+                if (slow_push(&slow, &nslow, &cap, &sb) < 0) { fprintf(stderr, "Slow block list: out of memory.\n"); goto out; }
+            }
+            done2++;
+            if (targeted || done2 % 16 == 0 || i + 1 == total)
+                progress_show(&progress, "Pass 2/2: confirmation", done2 * BUF_SIZE, npass2 * BUF_SIZE);
+        }
+        fprintf(stderr, "\n");
+
+        /* Location (and targeted rewrite) inside confirmed blocks. */
+        size_t nconf = 0;
+        for (size_t k = 0; k < nslow; k++) nconf += slow[k].status == SB_CONFIRMED;
+        double ref = -1.0;
+        if (nconf) {
+            ref = calibrate_zone_ref(&io, buf, tmp, size, total, pass1, median, zsz);
+            fprintf(stderr, "Locating in %zu confirmed block(s), %zu KiB zones", nconf, zsz / 1024);
+            if (ref > 0) fprintf(stderr, " (healthy reference zone: %.3f ms)", ref);
+            fprintf(stderr, "…\n");
+        }
+        size_t done_conf = 0;
+        progress_begin(&progress, repair ? "Location and rewrite" : "Location", (uint64_t)nconf * BUF_SIZE);
+        for (size_t k = 0; k < nslow; k++) {
+            if (slow[k].status != SB_CONFIRMED) continue;
+            uint64_t off = slow[k].index * (uint64_t)BUF_SIZE;
+            size_t n = (size - off > BUF_SIZE) ? BUF_SIZE : (size_t)(size - off);
+            double zt[ZONES_PER_BLOCK];
+            size_t nz = 0;
+            int mr = measure_zones(&io, buf, tmp, size, off, n, zsz, zt, &nz);
+            done_conf++;
+            progress_show(&progress, repair ? "Location and rewrite" : "Location",
+                          (uint64_t)done_conf * BUF_SIZE, (uint64_t)nconf * BUF_SIZE);
+            if (mr < 0) {
+                /* Became unreadable since pass 2: handled as an unreadable block. */
+                slow[k].status = SB_UNREADABLE; errors++;
+                fprintf(stderr, "\nBlock %" PRIu64 " became unreadable; checking sector by sector…\n", slow[k].index);
                 uint64_t bad = read_sectors(&io, buf, n, off, op, repair ? "PENDING" : "NONE", 1, NULL);
                 if (bad == UINT64_MAX) goto out;
                 bad_sectors += bad;
+                continue;
             }
-        }
-        int slow2 = ms > thr_i;
-        if (ms < 0 || slow2 || failed1 || slow1) {
-            double ms1 = pass1 ? (double)pass1[i] : -2.0;
-            int status = ms < 0 ? SB_UNREADABLE : failed1 ? SB_TRANSIENT
-                       : (slow2 && (!pass1 || slow1)) ? SB_CONFIRMED : SB_INTERMITTENT;
-            slow_block_t sb = {.index = i, .ms = ms, .ms1 = ms1, .med = med_i, .status = status};
-            if (slow_push(&slow, &nslow, &cap, &sb) < 0) { fprintf(stderr, "Slow block list: out of memory.\n"); goto out; }
-        }
-        done2++;
-        if (targeted || done2 % 16 == 0 || i + 1 == total)
-            progress_show(&progress, "Pass 2/2: confirmation", done2 * BUF_SIZE, npass2 * BUF_SIZE);
-    }
-    free(local); local = NULL;
-    fprintf(stderr, "\n");
-
-    /* Location (and targeted rewrite) inside confirmed blocks. */
-    size_t nconf = 0;
-    for (size_t k = 0; k < nslow; k++) nconf += slow[k].status == SB_CONFIRMED;
-    double ref = -1.0;
-    if (nconf) {
-        ref = calibrate_zone_ref(&io, buf, tmp, size, total, pass1, median, zsz);
-        fprintf(stderr, "Locating in %zu confirmed block(s), %zu KiB zones", nconf, zsz / 1024);
-        if (ref > 0) fprintf(stderr, " (healthy reference zone: %.3f ms)", ref);
-        fprintf(stderr, "…\n");
-    }
-    free(pass1); pass1 = NULL;
-    size_t done_conf = 0;
-    progress_begin(&progress, repair ? "Location and rewrite" : "Location", (uint64_t)nconf * BUF_SIZE);
-    for (size_t k = 0; k < nslow; k++) {
-        if (slow[k].status != SB_CONFIRMED) continue;
-        uint64_t off = slow[k].index * (uint64_t)BUF_SIZE;
-        size_t n = (size - off > BUF_SIZE) ? BUF_SIZE : (size_t)(size - off);
-        double zt[ZONES_PER_BLOCK];
-        size_t nz = 0;
-        int mr = measure_zones(&io, buf, tmp, size, off, n, zsz, zt, &nz);
-        done_conf++;
-        progress_show(&progress, repair ? "Location and rewrite" : "Location",
-                      (uint64_t)done_conf * BUF_SIZE, (uint64_t)nconf * BUF_SIZE);
-        if (mr < 0) {
-            /* Became unreadable since pass 2: handled as an unreadable block. */
-            slow[k].status = SB_UNREADABLE; errors++;
-            fprintf(stderr, "\nBlock %" PRIu64 " became unreadable; checking sector by sector…\n", slow[k].index);
-            uint64_t bad = read_sectors(&io, buf, n, off, op, repair ? "PENDING" : "NONE", 1, NULL);
-            if (bad == UINT64_MAX) goto out;
-            bad_sectors += bad;
-            continue;
-        }
-        double base = ref;
-        if (base <= 0) { double v[ZONES_PER_BLOCK]; memcpy(v, zt, nz * sizeof(*v)); base = median_of(v, nz); }
-        double excess = slow[k].ms - slow[k].med, sum = 0;
-        size_t first = nzones;
-        for (size_t z = 0; z < nz; z++) {
-            sum += zt[z];
-            if (zt[z] - base >= 0.5 * excess || (zt[z] >= zone_factor * base && zt[z] - base >= ZONE_MIN_EXCESS_MS)) {
-                size_t zo = z * zsz;
-                zone_t zn = {.block = k, .off = off + zo, .len = n - zo < zsz ? n - zo : zsz, .t = zt[z], .base = base, .t_after = -1};
-                if (zone_push(&zones, &nzones, &zcap, &zn) < 0) { perror("zone allocation"); goto out; }
-            }
-        }
-        if (nzones == first) {
-            /* No zone stands out: slowness spread over the whole block, or not reproduced. */
-            if (sum - (double)nz * base >= 0.5 * excess) {
-                for (size_t z = 0; z < nz; z++) {
+            double base = ref;
+            if (base <= 0) { double v[ZONES_PER_BLOCK]; memcpy(v, zt, nz * sizeof(*v)); base = median_of(v, nz); }
+            double excess = slow[k].ms - slow[k].med, sum = 0;
+            size_t first = nzones;
+            for (size_t z = 0; z < nz; z++) {
+                sum += zt[z];
+                if (zt[z] - base >= 0.5 * excess || (zt[z] >= zone_factor * base && zt[z] - base >= ZONE_MIN_EXCESS_MS)) {
                     size_t zo = z * zsz;
                     zone_t zn = {.block = k, .off = off + zo, .len = n - zo < zsz ? n - zo : zsz, .t = zt[z], .base = base, .t_after = -1};
                     if (zone_push(&zones, &nzones, &zcap, &zn) < 0) { perror("zone allocation"); goto out; }
                 }
-            } else { slow[k].status = SB_NOT_REPRODUCED; continue; }
-        }
-        if (!repair) continue;
-        /* buf holds the block's data that was just read: only the slow zones are rewritten. */
-        for (size_t j = first; j < nzones; j++) {
-            if (dio_pwrite(&io, buf + (zones[j].off - off), zones[j].len, zones[j].off) == 0) zones[j].written = 1;
-            else fprintf(stderr, "\nZone write failed at LBA %" PRIu64 ": %s\n", zones[j].off / log_sector_size, strerror(errno));
-        }
-        if (fdatasync(fd) < 0) {
-            perror("fdatasync");
-            for (size_t j = first; j < nzones; j++) zones[j].written = 0;
-        }
-        drop_cache(fd, off, n);
-        for (size_t j = first; j < nzones; j++)
-            if (zones[j].written && dio_pread(&io, tmp, zones[j].len, zones[j].off) == 0 &&
-                memcmp(tmp, buf + (zones[j].off - off), zones[j].len) == 0)
-                zones[j].verified = 1;
-    }
-    if (nconf) fprintf(stderr, "\n");
-
-    /* Deferred check: the disk's cache is flushed before each new measurement. */
-    size_t nverif = 0;
-    for (size_t j = 0; j < nzones; j++) nverif += zones[j].verified != 0;
-    if (repair && nverif) {
-        fprintf(stderr, "Deferred check of %zu rewritten zone(s)…\n", nverif);
-        size_t done = 0;
-        progress_begin(&progress, "Deferred check", 0);
-        for (size_t j = 0; j < nzones; j++) {
-            if (!zones[j].verified) continue;
-            evict_drive_cache(&io, tmp, size, zones[j].off);
-            if (zones[j].off + zones[j].len + log_sector_size <= size)
-                (void)dio_pread(&io, tmp, log_sector_size, zones[j].off + zones[j].len);
-            if (timed_pread(&io, tmp, zones[j].len, zones[j].off, &zones[j].t_after) < 0) {
-                zones[j].verified = 0; zones[j].t_after = -1;
-            } else {
-                zones[j].still_slow = zones[j].t_after - zones[j].base >= 0.5 * (zones[j].t - zones[j].base) &&
-                                      zones[j].t_after > zones[j].base * 1.5;
             }
-            done++;
-            progress_show(&progress, "Deferred check", (uint64_t)done * zones[j].len, (uint64_t)nverif * zones[j].len);
-        }
-        fprintf(stderr, "\n");
-    }
-
-    /* Report and log. */
-    size_t n_unread = 0, n_conf = 0, n_inter = 0, n_trans = 0;
-    size_t z_ok = 0, z_still = 0, z_fail = 0, u_fixed = 0, u_fail = 0;
-    uint64_t zeroed = 0;
-    for (size_t k = 0; k < nslow; k++) {
-        n_unread += slow[k].status == SB_UNREADABLE;
-        n_conf += slow[k].status == SB_CONFIRMED;
-        n_inter += slow[k].status == SB_INTERMITTENT || slow[k].status == SB_NOT_REPRODUCED;
-        n_trans += slow[k].status == SB_TRANSIENT;
-    }
-    printf("Reported blocks: %zu — confirmed slow: %zu, intermittent (not confirmed): %zu, unreadable: %zu "
-           "(unreadable sectors: %" PRIu64 "), transient read errors: %zu.\n",
-           nslow, n_conf, n_inter, n_unread, bad_sectors, n_trans);
-    size_t zi = 0;
-    for (size_t k = 0; k < nslow; k++) {
-        uint64_t off = slow[k].index * (uint64_t)BUF_SIZE;
-        size_t n = (size - off > BUF_SIZE) ? BUF_SIZE : (size_t)(size - off);
-        char m1[32], m2[32], state[160], action[160];
-        fmt_ms(m1, sizeof(m1), slow[k].ms1); fmt_ms(m2, sizeof(m2), slow[k].ms);
-        printf("  block %" PRIu64 " (LBA %" PRIu64 "): ", slow[k].index, off / log_sector_size);
-        if (slow[k].status == SB_TRANSIENT) {
-            printf("read error on pass 1 only, readable on pass 2 (%s) — not rewritten\n", m2);
-            snprintf(state, sizeof(state), "TRANSIENT READ ERROR: pass 1 failed, pass 2 read in %s", m2);
-            if (log_event(op, off / log_sector_size, state, repair ? "NONE (readable again, not rewritten)" : "NONE") < 0) goto out;
-            continue;
-        }
-        if (slow[k].status == SB_INTERMITTENT || slow[k].status == SB_NOT_REPRODUCED) {
-            if (slow[k].status == SB_INTERMITTENT)
-                snprintf(state, sizeof(state), "INTERMITTENT: pass 1 %s, pass 2 %s", m1, m2);
-            else
-                snprintf(state, sizeof(state), "INTERMITTENT: passes 1/2 %s / %s, not reproduced during location", m1, m2);
-            printf("%s — not rewritten\n", state + strlen("INTERMITTENT: "));
-            if (log_event(op, off / log_sector_size, state, repair ? "NONE (not confirmed, not rewritten)" : "NONE") < 0) goto out;
-            continue;
-        }
-        if (slow[k].status == SB_UNREADABLE) {
-            printf("unreadable");
-            if (!repair) { printf("\n"); continue; }
-            /* Rewrite only the physical sectors that contain a lost logical sector. */
-            unsigned char badmap[BUF_SIZE / 512 / 8];
-            memset(badmap, 0, sizeof(badmap));
-            uint64_t bad = read_sectors(&io, buf, n, off, op, "", 0, badmap);
-            int wfail = 0;
-            size_t nphys = 0;
-            if (bad) {
-                for (size_t p = 0; p < n; p += phys_sector_size) {
-                    size_t pl = n - p < phys_sector_size ? n - p : phys_sector_size, need = 0;
-                    for (size_t s = p; s < p + pl; s += log_sector_size) {
-                        size_t idx = s / log_sector_size;
-                        if (badmap[idx / 8] & (1U << (idx % 8))) need = 1;
+            if (nzones == first) {
+                /* No zone stands out: slowness spread over the whole block, or not reproduced. */
+                if (sum - (double)nz * base >= 0.5 * excess) {
+                    for (size_t z = 0; z < nz; z++) {
+                        size_t zo = z * zsz;
+                        zone_t zn = {.block = k, .off = off + zo, .len = n - zo < zsz ? n - zo : zsz, .t = zt[z], .base = base, .t_after = -1};
+                        if (zone_push(&zones, &nzones, &zcap, &zn) < 0) { perror("zone allocation"); goto out; }
                     }
-                    if (!need) continue;
-                    nphys++;
-                    if (dio_pwrite(&io, buf + p, pl, off + p) < 0) wfail = 1;
+                } else { slow[k].status = SB_NOT_REPRODUCED; continue; }
+            }
+            if (!repair) continue;
+            /* buf holds the block's data that was just read: only the slow zones are rewritten. */
+            for (size_t j = first; j < nzones; j++) {
+                if (dio_pwrite(&io, buf + (zones[j].off - off), zones[j].len, zones[j].off) == 0) zones[j].written = 1;
+                else fprintf(stderr, "\nZone write failed at LBA %" PRIu64 ": %s\n", zones[j].off / log_sector_size, strerror(errno));
+            }
+            if (fdatasync(fd) < 0) {
+                perror("fdatasync");
+                for (size_t j = first; j < nzones; j++) zones[j].written = 0;
+            }
+            drop_cache(fd, off, n);
+            for (size_t j = first; j < nzones; j++)
+                if (zones[j].written && dio_pread(&io, tmp, zones[j].len, zones[j].off) == 0 &&
+                    memcmp(tmp, buf + (zones[j].off - off), zones[j].len) == 0)
+                    zones[j].verified = 1;
+        }
+        if (nconf) fprintf(stderr, "\n");
+
+        /* Deferred check: the disk's cache is flushed before each new measurement. */
+        size_t nverif = 0;
+        for (size_t j = 0; j < nzones; j++) nverif += zones[j].verified != 0;
+        if (repair && nverif) {
+            fprintf(stderr, "Deferred check of %zu rewritten zone(s)…\n", nverif);
+            size_t done = 0;
+            progress_begin(&progress, "Deferred check", 0);
+            for (size_t j = 0; j < nzones; j++) {
+                if (!zones[j].verified) continue;
+                evict_drive_cache(&io, tmp, size, zones[j].off);
+                if (zones[j].off + zones[j].len + log_sector_size <= size)
+                    (void)dio_pread(&io, tmp, log_sector_size, zones[j].off + zones[j].len);
+                if (timed_pread(&io, tmp, zones[j].len, zones[j].off, &zones[j].t_after) < 0) {
+                    zones[j].verified = 0; zones[j].t_after = -1;
+                } else {
+                    zones[j].still_slow = zones[j].t_after - zones[j].base >= 0.5 * (zones[j].t - zones[j].base) &&
+                                          zones[j].t_after > zones[j].base * 1.5;
                 }
-                if (!wfail && fdatasync(fd) < 0) wfail = 1;
-                drop_cache(fd, off, n);
-                if (!wfail && (dio_pread(&io, tmp, n, off) < 0 || memcmp(tmp, buf, n) != 0)) wfail = 2;
+                done++;
+                progress_show(&progress, "Deferred check", (uint64_t)done * zones[j].len, (uint64_t)nverif * zones[j].len);
             }
-            if (!bad) snprintf(action, sizeof(action), "NONE: sectors read back successfully");
-            else if (wfail == 1) { snprintf(action, sizeof(action), "FAILED: write/sync"); u_fail++; }
-            else if (wfail == 2) {
-                snprintf(action, sizeof(action), "FAILED: verification (%zu physical sector(s) rewritten, still unreadable)", nphys);
-                u_fail++;
-            }
-            else {
-                snprintf(action, sizeof(action), "REWRITE VERIFIED; %" PRIu64 " unreadable sector(s) replaced with zeros "
-                         "(%zu physical sector(s) rewritten)", bad, nphys);
-                u_fixed++; zeroed += bad;
-            }
-            printf(" — %s\n", action);
-            /* Final outcome logged for each lost LBA (the pass 1/2 entries say PENDING). */
-            if (!bad) {
-                if (log_event(op, off / log_sector_size, "DEFECTIVE: read failed earlier, readable now", action) < 0) goto out;
-            } else {
-                for (size_t idx = 0; idx < n / log_sector_size; idx++)
-                    if ((badmap[idx / 8] & (1U << (idx % 8))) &&
-                        log_event(op, off / log_sector_size + idx, "DEFECTIVE: read failed", action) < 0) goto out;
-            }
-            continue;
+            fprintf(stderr, "\n");
         }
-        printf("slow (pass 1: %s, pass 2: %s)\n", m1, m2);
-        for (; zi < nzones && zones[zi].block < k; zi++) {}
-        for (; zi < nzones && zones[zi].block == k; zi++) {
-            zone_t *z = &zones[zi];
-            uint64_t lba = z->off / log_sector_size, nsec = z->len / log_sector_size;
-            printf("    zone LBA %" PRIu64 "–%" PRIu64 " (%zu KiB): %.3f ms (healthy zone: %.3f ms)",
-                   lba, lba + nsec - 1, z->len / 1024, z->t, z->base);
-            if (!repair) snprintf(action, sizeof(action), "NONE");
-            else if (!z->written) { snprintf(action, sizeof(action), "FAILED: write/sync"); z_fail++; }
-            else if (!z->verified) { snprintf(action, sizeof(action), "FAILED: verification"); z_fail++; }
-            else if (z->still_slow) { snprintf(action, sizeof(action), "REWRITE VERIFIED, STILL SLOW (%.3f ms)", z->t_after); z_ok++; z_still++; }
-            else { snprintf(action, sizeof(action), "REWRITE VERIFIED, FAST (%.3f ms)", z->t_after); z_ok++; }
-            if (repair) printf(" → %s", action);
-            printf("\n");
-            snprintf(state, sizeof(state), "SLOW: zone LBA %" PRIu64 "-%" PRIu64 " (%zu KiB) %.3f ms (healthy zone %.3f ms); block %s / %s",
-                     lba, lba + nsec - 1, z->len / 1024, z->t, z->base, m1, m2);
-            if (log_event(op, lba, state, action) < 0) goto out;
+
+        /* Report and log. */
+        size_t n_unread = 0, n_conf = 0, n_inter = 0, n_trans = 0;
+        size_t z_ok = 0, z_still = 0, z_fail = 0, u_fixed = 0, u_fail = 0;
+        uint64_t zeroed = 0;
+        for (size_t k = 0; k < nslow; k++) {
+            n_unread += slow[k].status == SB_UNREADABLE;
+            n_conf += slow[k].status == SB_CONFIRMED;
+            n_inter += slow[k].status == SB_INTERMITTENT || slow[k].status == SB_NOT_REPRODUCED;
+            n_trans += slow[k].status == SB_TRANSIENT;
         }
+        printf("Reported blocks: %zu — confirmed slow: %zu, intermittent (not confirmed): %zu, unreadable: %zu "
+               "(unreadable sectors: %" PRIu64 "), transient read errors: %zu.\n",
+               nslow, n_conf, n_inter, n_unread, bad_sectors, n_trans);
+        size_t zi = 0;
+        for (size_t k = 0; k < nslow; k++) {
+            uint64_t off = slow[k].index * (uint64_t)BUF_SIZE;
+            size_t n = (size - off > BUF_SIZE) ? BUF_SIZE : (size_t)(size - off);
+            char m1[32], m2[32], state[160], action[160];
+            fmt_ms(m1, sizeof(m1), slow[k].ms1); fmt_ms(m2, sizeof(m2), slow[k].ms);
+            printf("  block %" PRIu64 " (LBA %" PRIu64 "): ", slow[k].index, off / log_sector_size);
+            if (slow[k].status == SB_TRANSIENT) {
+                printf("read error on pass 1 only, readable on pass 2 (%s) — not rewritten\n", m2);
+                snprintf(state, sizeof(state), "TRANSIENT READ ERROR: pass 1 failed, pass 2 read in %s", m2);
+                if (log_event(op, off / log_sector_size, state, repair ? "NONE (readable again, not rewritten)" : "NONE") < 0) goto out;
+                if (pass1) pass1[slow[k].index] = (float)slow[k].ms;
+                continue;
+            }
+            if (slow[k].status == SB_INTERMITTENT || slow[k].status == SB_NOT_REPRODUCED) {
+                if (slow[k].status == SB_INTERMITTENT)
+                    snprintf(state, sizeof(state), "INTERMITTENT: pass 1 %s, pass 2 %s", m1, m2);
+                else
+                    snprintf(state, sizeof(state), "INTERMITTENT: passes 1/2 %s / %s, not reproduced during location", m1, m2);
+                printf("%s — not rewritten\n", state + strlen("INTERMITTENT: "));
+                if (log_event(op, off / log_sector_size, state, repair ? "NONE (not confirmed, not rewritten)" : "NONE") < 0) goto out;
+                if (pass1) pass1[slow[k].index] = (float)slow[k].ms;
+                continue;
+            }
+            if (slow[k].status == SB_UNREADABLE) {
+                printf("unreadable");
+                if (!repair) { printf("\n"); continue; }
+                /* Rewrite only the physical sectors that contain a lost logical sector. */
+                unsigned char badmap[BUF_SIZE / 512 / 8];
+                memset(badmap, 0, sizeof(badmap));
+                uint64_t bad = read_sectors(&io, buf, n, off, op, "", 0, badmap);
+                int wfail = 0;
+                size_t nphys = 0;
+                if (bad) {
+                    for (size_t p = 0; p < n; p += phys_sector_size) {
+                        size_t pl = n - p < phys_sector_size ? n - p : phys_sector_size, need = 0;
+                        for (size_t s = p; s < p + pl; s += log_sector_size) {
+                            size_t idx = s / log_sector_size;
+                            if (badmap[idx / 8] & (1U << (idx % 8))) need = 1;
+                        }
+                        if (!need) continue;
+                        nphys++;
+                        if (dio_pwrite(&io, buf + p, pl, off + p) < 0) wfail = 1;
+                    }
+                    if (!wfail && fdatasync(fd) < 0) wfail = 1;
+                    drop_cache(fd, off, n);
+                    if (!wfail && (dio_pread(&io, tmp, n, off) < 0 || memcmp(tmp, buf, n) != 0)) wfail = 2;
+                }
+                if (!bad) snprintf(action, sizeof(action), "NONE: sectors read back successfully");
+                else if (wfail == 1) { snprintf(action, sizeof(action), "FAILED: write/sync"); u_fail++; }
+                else if (wfail == 2) {
+                    snprintf(action, sizeof(action), "FAILED: verification (%zu physical sector(s) rewritten, still unreadable)", nphys);
+                    u_fail++;
+                }
+                else {
+                    snprintf(action, sizeof(action), "REWRITE VERIFIED; %" PRIu64 " unreadable sector(s) replaced with zeros "
+                             "(%zu physical sector(s) rewritten)", bad, nphys);
+                    u_fixed++; zeroed += bad;
+                }
+                printf(" — %s\n", action);
+                /* Next round: a block readable again or repaired is no longer a candidate. */
+                if (pass1) pass1[slow[k].index] = (!bad || !wfail) ? (float)slow[k].med : -1.0f;
+                /* Final outcome logged for each lost LBA (the pass 1/2 entries say PENDING). */
+                if (!bad) {
+                    if (log_event(op, off / log_sector_size, "DEFECTIVE: read failed earlier, readable now", action) < 0) goto out;
+                } else {
+                    for (size_t idx = 0; idx < n / log_sector_size; idx++)
+                        if ((badmap[idx / 8] & (1U << (idx % 8))) &&
+                            log_event(op, off / log_sector_size + idx, "DEFECTIVE: read failed", action) < 0) goto out;
+                }
+                continue;
+            }
+            printf("slow (pass 1: %s, pass 2: %s)\n", m1, m2);
+            int fixed = repair;
+            for (; zi < nzones && zones[zi].block < k; zi++) {}
+            for (; zi < nzones && zones[zi].block == k; zi++) {
+                zone_t *z = &zones[zi];
+                fixed &= z->verified && !z->still_slow;
+                uint64_t lba = z->off / log_sector_size, nsec = z->len / log_sector_size;
+                printf("    zone LBA %" PRIu64 "–%" PRIu64 " (%zu KiB): %.3f ms (healthy zone: %.3f ms)",
+                       lba, lba + nsec - 1, z->len / 1024, z->t, z->base);
+                if (!repair) snprintf(action, sizeof(action), "NONE");
+                else if (!z->written) { snprintf(action, sizeof(action), "FAILED: write/sync"); z_fail++; }
+                else if (!z->verified) { snprintf(action, sizeof(action), "FAILED: verification"); z_fail++; }
+                else if (z->still_slow) { snprintf(action, sizeof(action), "REWRITE VERIFIED, STILL SLOW (%.3f ms)", z->t_after); z_ok++; z_still++; }
+                else { snprintf(action, sizeof(action), "REWRITE VERIFIED, FAST (%.3f ms)", z->t_after); z_ok++; }
+                if (repair) printf(" → %s", action);
+                printf("\n");
+                snprintf(state, sizeof(state), "SLOW: zone LBA %" PRIu64 "-%" PRIu64 " (%zu KiB) %.3f ms (healthy zone %.3f ms); block %s / %s",
+                         lba, lba + nsec - 1, z->len / 1024, z->t, z->base, m1, m2);
+                if (log_event(op, lba, state, action) < 0) goto out;
+            }
+            /* Next round: only a block with a zone still slow or not rewritten is retried. */
+            if (pass1) pass1[slow[k].index] = fixed ? (float)slow[k].med : (float)slow[k].ms;
+        }
+        if (repair)
+            printf("Repair report: zones rewritten and verified=%zu (still slow=%zu), failures=%zu; "
+                   "unreadable blocks repaired=%zu, failures=%zu, sectors replaced with zeros=%" PRIu64 "; "
+                   "intermittent blocks not rewritten=%zu.\n",
+                   z_ok, z_still, z_fail, u_fixed, u_fail, zeroed, n_inter);
+        any_trans |= n_trans != 0;   /* a transient read error of any round is reported in rc */
+        rc = repair ? ((z_fail || u_fail || any_trans) ? -1 : 0) : (errors ? -1 : 0);
     }
-    if (repair)
-        printf("Repair report: zones rewritten and verified=%zu (still slow=%zu), failures=%zu; "
-               "unreadable blocks repaired=%zu, failures=%zu, sectors replaced with zeros=%" PRIu64 "; "
-               "intermittent blocks not rewritten=%zu.\n",
-               z_ok, z_still, z_fail, u_fixed, u_fail, zeroed, n_inter);
-    rc = repair ? ((z_fail || u_fail || n_trans) ? -1 : 0) : (errors ? -1 : 0);
 out:
     free(zones); free(slow); free(local); free(pass1); free(sample); free(buf); free(tmp); dio_close(&io); return rc;
 }
@@ -3193,6 +3284,62 @@ static int pager_key(int c, size_t *top, int *follow) {
     if (c == KEY_END) { *follow = 1; return 1; }
     return c == KEY_RESIZE;
 }
+/* Contextual help (key ?) of each TUI screen. */
+static const char *const help_multi[] = {
+    "Up/Down (or j/k) move the cursor",
+    "Space or x select or deselect a disk",
+    "a select all free disks",
+    "Enter choose the operation (or run if a task exists)",
+    "r run all tasks, u remove the disk from its task",
+    "s cycle sort: name, size, type, status",
+    "q quit",
+    "? show this help",
+};
+static const size_t help_multi_n = sizeof(help_multi) / sizeof(help_multi[0]);
+static const char *const help_opchoice[] = {
+    "Up/Down (or j/k) move the cursor",
+    "Enter or 1-7 choose the operation",
+    "q back to the selection",
+    "? show this help",
+};
+static const size_t help_opchoice_n = sizeof(help_opchoice) / sizeof(help_opchoice[0]);
+static const char *const help_menu[] = {
+    "Up/Down (or j/k) move the cursor",
+    "Enter or 1-7 run the operation",
+    "r refresh the disk identity",
+    "q quit",
+    "? show this help",
+};
+static const size_t help_menu_n = sizeof(help_menu) / sizeof(help_menu[0]);
+static const char *const help_dash[] = {
+    "Up/Down (or j/k) choose a disk",
+    "Enter view its log (q/Esc/Enter to go back)",
+    "s arm or disarm automatic power-off",
+    "q interrupt all operations",
+    "? show this help (operations keep running)",
+};
+static const size_t help_dash_n = sizeof(help_dash) / sizeof(help_dash[0]);
+static const char *const help_pager[] = {
+    "Up/Down PgUp/PgDn Home/End scroll",
+    "End follows the log",
+    "q, Esc or Enter back",
+    "? show this help",
+};
+static const size_t help_pager_n = sizeof(help_pager) / sizeof(help_pager[0]);
+
+static void show_help(const char *title, const char *const *lines, size_t n) {
+    fputs("\033[H\033[J", stderr);
+    print_tui_rule('T', 'T');
+    print_tui_line(title);
+    print_tui_rule('M', 'M');
+    for (size_t i = 0; i < n; i++) print_tui_line(lines[i]);
+    print_tui_rule('M', 'M');
+    print_tui_line_attr("Press any key to close this help.", ui_col(COL_DIM));
+    print_tui_rule('B', 'B');
+    fflush(stderr);
+    wait_any_key();
+}
+
 /* Blocking pager, closed by q, Escape or Enter. */
 static void pager_run(const char *title, const char *title_color, const char *buf, size_t len) {
     size_t top = 0;
@@ -3202,6 +3349,7 @@ static void pager_run(const char *title, const char *title_color, const char *bu
                    "↑/↓ PgUp/PgDn Home/End scroll · q, Esc or Enter: back");
         int c = read_key();
         if (c == EOF || c == 'q' || c == 'Q' || c == KEY_ESC || c == '\r' || c == '\n') return;
+        if (c == '?') { show_help("Help · pager", help_pager, help_pager_n); continue; }
         pager_key(c, &top, &follow);
     }
 }
@@ -3369,6 +3517,7 @@ static int tui_menu(int fd, uint64_t size, const char *dev) {
         fputs("\033[J",stderr); fflush(stderr);
         int c=read_key(); if(c=='q'||c=='Q'||c==EOF) break;
         if(c==KEY_RESIZE) continue;
+        if(c=='?') { show_help("Help · single-disk menu", help_menu, help_menu_n); continue; }
         if(c=='r'||c=='R') { TUI_PROBE(); continue; }
         c=op_menu_key(items,&menu_cursor,c);
         if(c=='1') { smart_in_pager(fd, dev); continue; }
@@ -3687,7 +3836,7 @@ static void dash_draw(const job_t *jobs, size_t njobs, const worker_slot_t *slot
             if (run && has_prog && w.updated.tv_sec && stale >= 10.0)
                 snprintf(right, sizeof(right), "updated %.0f s ago", stale);
             snprintf(left, sizeof(left), "  › %s", last);
-            print_tui_line_lr(left, right, ui_col("\033[33m"));
+            print_tui_line_lr(left, right, ui_col(COL_YELLOW));
         }
     }
     if (shown < njobs) {
@@ -3883,6 +4032,61 @@ static void plan_task_names(const task_plan_t *p, size_t count, int t, char *out
 }
 
 /* Multi-disk selection and task plan, then parallel execution (one process per disk). */
+static int sort_mode = 0;   /* 0 name, 1 size (desc), 2 type, 3 status */
+static int disk_cmp_idx(const void *pa, const void *pb) {
+    const size_t *ia = pa, *ib = pb;
+    const disk_info_t *a = &tui_disks[*ia];
+    const disk_info_t *b = &tui_disks[*ib];
+    int r = 0;
+    if (sort_mode == 0) {
+        r = strcmp(a->name, b->name);
+    } else if (sort_mode == 1) {
+        if (a->bytes < b->bytes) r = 1;
+        else if (a->bytes > b->bytes) r = -1;
+        else r = strcmp(a->name, b->name);
+    } else if (sort_mode == 2) {
+        r = strcmp(a->kind, b->kind);
+        if (r == 0) r = strcmp(a->name, b->name);
+    } else {
+        int sa = a->system_disk ? 2 : (a->in_use ? 1 : 0);
+        int sb = b->system_disk ? 2 : (b->in_use ? 1 : 0);
+        if (sa != sb) r = sb - sa;
+        else r = strcmp(a->name, b->name);
+    }
+    return r;
+}
+static void sort_disks(size_t count, unsigned char *selected, size_t *cursor, task_plan_t *plan) {
+    char cursor_name[DISK_NAME_LEN];
+    cursor_name[0] = '\0';
+    if (*cursor < count) {
+        size_t n = strlen(tui_disks[*cursor].name);
+        if (n >= DISK_NAME_LEN) n = DISK_NAME_LEN - 1;
+        memcpy(cursor_name, tui_disks[*cursor].name, n);
+        cursor_name[n] = '\0';
+    }
+    static size_t idx[MAX_DISKS];
+    static disk_info_t tmp_disks[MAX_DISKS];
+    static unsigned char tmp_sel[MAX_DISKS];
+    static int tmp_task[MAX_DISKS];
+    for (size_t i = 0; i < count; i++) idx[i] = i;
+    qsort(idx, count, sizeof(size_t), disk_cmp_idx);
+    for (size_t i = 0; i < count; i++) {
+        tmp_disks[i] = tui_disks[idx[i]];
+        tmp_sel[i] = selected[idx[i]];
+        tmp_task[i] = plan->task[idx[i]];
+    }
+    for (size_t i = 0; i < count; i++) {
+        tui_disks[i] = tmp_disks[i];
+        selected[i] = tmp_sel[i];
+        plan->task[i] = tmp_task[i];
+    }
+    if (cursor_name[0]) {
+        for (size_t i = 0; i < count; i++) {
+            if (strcmp(tui_disks[i].name, cursor_name) == 0) { *cursor = i; break; }
+        }
+    }
+}
+
 static int tui_multi(void) {
     size_t count = scan_disks(tui_disks), cursor = 0, selected_count = 0;
     unsigned char selected[MAX_DISKS] = {0};
@@ -3938,7 +4142,7 @@ static int tui_multi(void) {
             if (sel_notice) print_tui_line_attr(sel_notice, ui_col(COL_YELLOW));   /* until the next key */
             else if (plan.n)
                 print_tui_line("Space select | Enter operation for the selection (none: run) | r run | u remove | q quit");
-            else print_tui_line("↑/↓ move | Space select | a select all | Enter choose the operation | q quit");
+            else print_tui_line("↑/↓ move | Space select | a select all | Enter choose the operation | s sort | ? help | q quit");
             if (first) snprintf(row, sizeof(row), "  ↑ %zu more above", first); else row[0] = '\0';
             print_tui_line_attr(row, ui_col(COL_DIM));
             for (size_t i = first; i < last; i++) {
@@ -3962,7 +4166,9 @@ static int tui_multi(void) {
             print_tui_rule('M', 'M');
             size_t assigned = 0;
             for (size_t i = 0; i < count; i++) assigned += plan.task[i] != 0;
-            snprintf(row, sizeof(row), "Selected: %zu / %zu · Tasks: %zu (%zu disk(s))", selected_count, count, plan.n, assigned);
+            snprintf(row, sizeof(row), "Selected: %zu / %zu · Tasks: %zu (%zu disk(s)) · Sort: %s",
+                     selected_count, count, plan.n, assigned,
+                     sort_mode == 0 ? "name" : sort_mode == 1 ? "size" : sort_mode == 2 ? "type" : "status");
             print_tui_line(row);
             sel_notice = NULL;
             if (!plan.n)
@@ -4017,12 +4223,19 @@ static int tui_multi(void) {
                     snprintf(notice_buf, sizeof(notice_buf), "/dev/%.64s removed from its task", tui_disks[cursor].name);
                     sel_notice = notice_buf;
                 }
+            } else if (c == 's' || c == 'S') {
+                sort_mode = (sort_mode + 1) % 4;
+                sort_disks(count, selected, &cursor, &plan);
+                snprintf(notice_buf, sizeof(notice_buf), "Sort: %s", sort_mode == 0 ? "name" : sort_mode == 1 ? "size" : sort_mode == 2 ? "type" : "status");
+                sel_notice = notice_buf;
             } else if (c == 'r' || c == 'R') {
                 if (plan.n) { run_plan = 1; break; }
                 sel_notice = "No task to run: select disks, then Enter";
             } else if (c == '\r' || c == '\n') {
                 if (selected_count) break;
                 if (plan.n) { run_plan = 1; break; }
+            } else if (c == '?') {
+                show_help("Help · multiple selection", help_multi, help_multi_n);
             }
         }
         if (run_plan) break;
@@ -4045,6 +4258,7 @@ static int tui_multi(void) {
             int c = read_key();
             if (c == EOF) { tcsetattr(STDIN_FILENO, TCSANOW, &saved); ui_end(); return 0; }
             if (c == 'q' || c == 'Q' || c == KEY_ESC) break;
+            if (c == '?') { show_help("Help · operation choice", help_opchoice, help_opchoice_n); continue; }
             c = op_menu_key(op_items_base, &op_cursor, c);
             if (c >= '1' && c <= '7') { chosen = c - '0'; break; }
         }
@@ -4326,6 +4540,7 @@ static int tui_multi(void) {
             } else if (ch == 3) asking = 1;
             else if (view >= 0) {
                 if (ch == 'q' || ch == 'Q' || ch == KEY_ESC || ch == '\r' || ch == '\n') view = -1;
+                else if (ch == '?') show_help("Help · log pager", help_pager, help_pager_n);
                 else pager_key(ch, &vtop, &vfollow);
             } else if (ch == 'q' || ch == 'Q') asking = 1;
             else if (ch == 's' || ch == 'S') {
@@ -4337,6 +4552,7 @@ static int tui_multi(void) {
                                             : "Automatic power-off cancelled.";
                 }
             }
+            else if (ch == '?') show_help("Help · dashboard", help_dash, help_dash_n);
             else if (ch == KEY_UP || ch == 'k') { if (dsel) dsel--; }
             else if (ch == KEY_DOWN || ch == 'j') { if (dsel + 1 < njobs) dsel++; }
             else if ((ch == '\r' || ch == '\n') && jobs[dsel].status != JR_NOT_STARTED) {
@@ -4407,7 +4623,9 @@ int main(int argc,char **argv) {
     if (argc==2 && (!strcmp(argv[1],"--help") || !strcmp(argv[1],"-h"))) { usage(stdout); return 0; }
     options_t o; if(parse_options(argc,argv,&o)<0) { usage(stderr); return 2; }
     opt_no_color = o.no_color;
+    ui_init_colors();
     shutdown_delay = o.shutdown_delay;
+    repair_rounds = o.repair_rounds;
     if (o.shutdown) {
         if (!power_off_available()) {
             fprintf(stderr, "--shutdown: no power-off command found (systemctl, shutdown or poweroff).\n");

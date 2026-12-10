@@ -8,7 +8,7 @@ trap 'rm -rf "$TMPDIR_TEST"' EXIT HUP INT TERM
 BIN="$TMPDIR_TEST/diskmedic"
 cc -O2 -Wall -Wextra -Werror -std=c99 "$ROOT/diskmedic.c" -o "$BIN"
 "$BIN" --version >"$TMPDIR_TEST/version.txt"
-grep -q 'DiskMedic 1.17.0' "$TMPDIR_TEST/version.txt"
+grep -q 'DiskMedic 1.18.0-rc1' "$TMPDIR_TEST/version.txt"
 "$BIN" --help >"$TMPDIR_TEST/help.txt"
 grep -q -- '--smart' "$TMPDIR_TEST/help.txt"
 grep -q -- '--secure-erase' "$TMPDIR_TEST/help.txt"
@@ -17,6 +17,7 @@ grep -q -- '--force' "$TMPDIR_TEST/help.txt"
 grep -q 'Space select.*Enter choose the' "$TMPDIR_TEST/help.txt"
 grep -q 'r (or Enter with nothing selected)' "$TMPDIR_TEST/help.txt"
 grep -q -- '--shutdown-delay' "$TMPDIR_TEST/help.txt"
+grep -q -- '--repair-rounds' "$TMPDIR_TEST/help.txt"
 
 expect_status() {
     wanted=$1
@@ -40,6 +41,15 @@ expect_status 2 /dev/null --smart --zero
 expect_status 1 /dev/null --verify
 grep -q 'is not a block device' "$TMPDIR_TEST/err.txt"
 expect_status 2 /dev/null --scan-slow --slow-factor 0.5
+# --repair-rounds: 1 to 100, only with --slow-repair.
+expect_status 2 /dev/null --slow-repair --repair-rounds 0
+expect_status 2 /dev/null --slow-repair --repair-rounds 101
+expect_status 2 /dev/null --slow-repair --repair-rounds abc
+expect_status 2 /dev/null --slow-repair --repair-rounds
+expect_status 2 /dev/null --scan-slow --repair-rounds 2
+expect_status 2 --tui --repair-rounds 2
+expect_status 1 /dev/null --slow-repair --repair-rounds 3
+grep -q 'is not a block device' "$TMPDIR_TEST/err.txt"
 expect_status 2 --force
 expect_status 2 /dev/null --force
 expect_status 2 /dev/null --verify --force

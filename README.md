@@ -129,6 +129,7 @@ Only one operation is accepted per run.
 | `--slow-factor N` | Slowness threshold = median × N (default: 4, minimum: 1) |
 | `--log FILE` | CSV log of bad or slow sectors (`--verify`, `--scan-slow`, `--slow-repair`, `--zero`) |
 | `--slow-repair` | Scan, then rewrite the confirmed slow zones only (destructive) |
+| `--repair-rounds N` | With `--slow-repair`: repeats pass 2, the rewrite and the report on the blocks still slow or unreadable, up to N times (1 to 100; stops early when none is left). Without it, the number is asked after pass 1 when run from a terminal without `--shutdown` (default: 1) |
 | `--zero` | Writes zeros over the whole disk, then reads back to verify (destructive; refused on SSD) |
 | `--trim` | TRIM of the whole disk in 1 GiB chunks, then reads back samples (destructive) |
 | `--secure-erase` | ATA Security Erase (*enhanced* mode if offered), or NVMe Sanitize / Format NVM (destructive) |
