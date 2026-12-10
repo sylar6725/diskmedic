@@ -250,6 +250,13 @@ keys_two_tasks() {
     esac
     printf 'r'; wait_screen 'press any key' 400; printf 'x'; sleep 1
 }
+# Slow repair: the number of rounds is chosen with the task; the plan is not run (q quits).
+keys_repair_rounds() {
+    select_disks || return 0
+    printf '4'; wait_screen 'NUMBER OF ROUNDS' 60
+    printf '3'; sleep 0.5; printf '\r'; wait_screen 'New task 1' 60
+    sleep 0.5; printf 'q'; sleep 1
+}
 keys_zero_trim() {
     select_disks || return 0
     run_task 5; wait_screen 'TRIM on these SSDs' 60
@@ -288,6 +295,14 @@ if command -v script >/dev/null 2>&1 && command -v timeout >/dev/null 2>&1; then
     [ "$(grep -c '^  \[OK\] .*· Verification' "$T/ts")" -eq 1 ] || fail "1 verification OK expected in the summary"
     [ "$(grep -c '^  \[OK\] .*· Slow scan' "$T/ts")" -eq 1 ] || fail "1 slow scan OK expected in the summary"
     [ "$(ls "$T"/par/diskmedic-*/*.log | wc -l)" -eq 2 ] || fail "2 logs expected"
+    echo "== $FMT (slow repair: number of rounds chosen with the task, plan not run)"
+    rm -rf "$T/par"; mkdir "$T/par"
+    sd_sums() { for n in $(ls /sys/block); do grep -q scsi_debug "/sys/block/$n/device/model" 2>/dev/null && md5sum <"/dev/$n"; done; }
+    before=$(sd_sums)
+    tui_run keys_repair_rounds
+    grep -q 'SLOW REPAIR · NUMBER OF ROUNDS' "$T/ts" || fail "rounds screen missing after choosing slow repair"
+    grep -q 'Slow-block repair (3 rounds)' "$T/ts" || fail "task does not show the 3 rounds chosen"
+    [ "$before" = "$(sd_sums)" ] || fail "quitting the menu modified the disks"
     # Same run with --shutdown: no key to wait for at the end, summary, then the power-off (dry run).
     echo "== $FMT (--shutdown: power-off once both disks are done)"
     rm -rf "$T/par"; mkdir "$T/par"

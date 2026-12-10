@@ -30,7 +30,7 @@
 #include <sys/mman.h>
 #include <sys/wait.h>
 
-#define DISKMEDIC_VERSION "1.18.0-rc1"
+#define DISKMEDIC_VERSION "1.18.0-rc2"
 #define BUF_SIZE (1024U * 1024U)
 #define ATA_TIMEOUT_MS (24U * 60U * 60U * 1000U)
 #define ATA_IDENTIFY 0xEC
@@ -92,7 +92,7 @@ static int opt_no_color = 0;
 /* Automatic power-off once every operation is finished (--shutdown, or the s key on the dashboard). */
 static int shutdown_armed = 0;
 static unsigned shutdown_delay = 60;
-/* Repair rounds of --slow-repair: 0 = ask after pass 1 when someone is at the terminal (else 1). */
+/* Repair rounds of --slow-repair: --repair-rounds, or chosen with the operation; 0 = not chosen (1 round). */
 #define MAX_REPLAY 100
 static int repair_rounds = 0;
 
@@ -336,7 +336,7 @@ static void usage(FILE *f) {
         "  --slow-factor N     Threshold = median × N (default: 4)\n"
         "  --repair-rounds N   With --slow-repair: repeat pass 2 + rewrite on the blocks\n"
         "                      still slow or unreadable, up to N times (1-100); without it,\n"
-        "                      asked after pass 1 at a terminal (default: 1)\n"
+        "                      asked before the YES confirmation at a terminal (default: 1)\n"
         "  --log FILE          CSV log of bad/slow sectors (scan/repair)\n"
         "  --force             With --zero or --slow-repair: run anyway on an SSD\n"
         "  --tui               Interactive menu; without a disk: disks processed in parallel\n"
@@ -592,6 +592,30 @@ static int confirm_mutation(void) {
     if (!fgets(line, sizeof(line), stdin)) return 0;
     line[strcspn(line, "\r\n")] = 0;
     return strcmp(line, "YES") == 0;
+}
+/*
+ * Number of slow-repair rounds, asked on the terminal (cooked mode) when the operation is
+ * chosen, before it starts: Enter keeps 1, end of input too.
+ */
+static int ask_repair_rounds(void) {
+    char line[32];
+    for (;;) {
+        fprintf(stderr, "Repair rounds: pass 2 and the rewrite are repeated on the blocks still slow "
+                        "or unreadable (1-%d) [1]: ", MAX_REPLAY);
+        fflush(stderr);
+        if (!fgets(line, sizeof(line), stdin)) return 1;
+        if (!strchr(line, '\n')) { int ch; while ((ch = getchar()) != EOF && ch != '\n') {} }
+        line[strcspn(line, "\r\n")] = 0;
+        if (!line[0]) return 1;
+        char *end; errno = 0; long v = strtol(line, &end, 10);
+        if (!errno && end != line && !*end && v >= 1 && v <= MAX_REPLAY) return (int)v;
+        fprintf(stderr, "Enter a number from 1 to %d.\n", MAX_REPLAY);
+    }
+}
+/* Single-disk menu: the slow-repair rounds are chosen just before the YES confirmation. */
+static int ask_rounds_then_confirm(int slow_repair) {
+    if (slow_repair) repair_rounds = ask_repair_rounds();
+    return confirm_mutation();
 }
 static int get_size(int fd, uint64_t *size) {
     unsigned long long n = 0;
@@ -2523,20 +2547,11 @@ static int slow_scan(int fd, uint64_t size, double factor, int repair) {
     if (!nsample) { fprintf(stderr, "No successful read.\n"); goto out; }
     /*
      * Repair rounds: pass 2, location/rewrite, deferred check and report, repeated on the
-     * blocks that are still slow or unreadable. Given by --repair-rounds, or else asked only
-     * when someone is at the terminal: not in a worker of the multi-disk TUI (stdin is
-     * /dev/null) nor before a power-off.
+     * blocks that are still slow or unreadable. The number is chosen before the operation
+     * starts (--repair-rounds, or asked with the operation): nothing is asked here, so an
+     * unattended run (power-off, multi-disk workers) never waits for an answer.
      */
-    int nreplay = repair_rounds > 0 ? repair_rounds : 1, any_trans = 0;
-    if (repair && !repair_rounds && !shutdown_armed && isatty(STDIN_FILENO)) {
-        fprintf(stderr, "How many times to replay pass 2 (and location/rewrite)? [1]: ");
-        fflush(stderr);
-        char rbuf[32];
-        if (fgets(rbuf, sizeof(rbuf), stdin)) {
-            int v = atoi(rbuf);
-            if (v >= 1) nreplay = v > MAX_REPLAY ? MAX_REPLAY : v;
-        }
-    }
+    int nreplay = repair && repair_rounds > 0 ? repair_rounds : 1, any_trans = 0;
     double median = median_of(sample, nsample);
     free(sample); sample = NULL;
     size_t nlocal = 0;
@@ -3551,7 +3566,7 @@ static int tui_menu(int fd, uint64_t size, const char *dev) {
             }
             else if(c=='6' && is_nvme && nvme_erase_preview(fd)<0) ret=-1;
             else if((claim=claim_device(dev))<0) ret=-1;
-            else if((print_target_disk(dev,size,op_label(c-'0')),!confirm_mutation())) { fprintf(stderr,"Confirmation declined.\n"); }
+            else if((print_target_disk(dev,size,op_label(c-'0')),!ask_rounds_then_confirm(c=='4'))) { fprintf(stderr,"Confirmation declined.\n"); }
             else if(c=='4') { tui_open_csv(dev); ret=slow_scan(fd,size,4.0,1); close_log(); if(log_failed) ret=-1; }
             else if(c=='5') { tui_open_csv(dev); ret=zero_disk(fd,size); close_log(); if(log_failed) ret=-1; }
             else if(c=='6') ret=secure_erase_any(fd,size);
@@ -4032,6 +4047,43 @@ static void plan_task_names(const task_plan_t *p, size_t count, int t, char *out
 }
 
 /* Multi-disk selection and task plan, then parallel execution (one process per disk). */
+/*
+ * Multi-disk menu: number of slow-repair rounds, chosen with the task (raw mode). The workers
+ * never ask, so a run with automatic power-off cannot wait for an answer. 0 = back.
+ */
+static int tui_ask_repair_rounds(int current) {
+    int v = current >= 1 ? current : 1, typing = 0;
+    fputs("\033[H\033[J", stderr);
+    for (;;) {
+        char row[128];
+        fputs("\033[H", stderr);
+        print_tui_rule('T', 'T');
+        print_tui_line("SLOW REPAIR · NUMBER OF ROUNDS");
+        print_tui_rule('M', 'M');
+        print_tui_line("Pass 2, the rewrite and the report are repeated on the blocks still");
+        print_tui_line("slow or unreadable; the rounds stop early when none is left.");
+        print_tui_line("");
+        snprintf(row, sizeof(row), "Rounds: %d  (1-%d)", v, MAX_REPLAY);
+        print_tui_line_attr(row, ui_col(COL_CYAN));
+        print_tui_rule('M', 'M');
+        print_tui_line("↑/↓ or +/- change · 0-9 type · Enter confirm · q or Esc back");
+        print_tui_rule('B', 'B');
+        fputs("\033[J", stderr); fflush(stderr);
+        int c = read_key();
+        if (c == EOF || c == 'q' || c == 'Q' || c == KEY_ESC) return 0;
+        if (c == '\r' || c == '\n') return v;
+        if (c == KEY_UP || c == '+' || c == 'k') { if (v < MAX_REPLAY) v++; typing = 0; }
+        else if (c == KEY_DOWN || c == '-' || c == 'j') { if (v > 1) v--; typing = 0; }
+        else if (c == KEY_HOME) { v = 1; typing = 0; }
+        else if (c == KEY_END) { v = MAX_REPLAY; typing = 0; }
+        else if (c >= '0' && c <= '9') {
+            int n = (typing ? v * 10 : 0) + (c - '0');
+            v = n < 1 ? 1 : n > MAX_REPLAY ? MAX_REPLAY : n;
+            typing = n >= 1 && n * 10 <= MAX_REPLAY;   /* another digit can still follow */
+        } else if (c == 127 || c == 8) { v = v / 10 >= 1 ? v / 10 : 1; typing = 1; }
+    }
+}
+
 static int sort_mode = 0;   /* 0 name, 1 size (desc), 2 type, 3 status */
 static int disk_cmp_idx(const void *pa, const void *pb) {
     const size_t *ia = pa, *ib = pb;
@@ -4182,7 +4234,9 @@ static int tui_multi(void) {
                 }
                 char names[1024];
                 plan_task_names(&plan, count, (int)k, names, sizeof(names));
-                snprintf(row, sizeof(row), "Task %zu · %s · %zu disk(s): %s", k, op_label(plan.op[k]),
+                char rounds[32] = "";
+                if (plan.op[k] == 4 && repair_rounds > 1) snprintf(rounds, sizeof(rounds), " (%d rounds)", repair_rounds);
+                snprintf(row, sizeof(row), "Task %zu · %s%s · %zu disk(s): %s", k, op_label(plan.op[k]), rounds,
                          plan_task_disks(&plan, count, (int)k), names);
                 print_tui_line_attr(row, ui_col(op_mutates(plan.op[k]) ? COL_RED : COL_CYAN));
             }
@@ -4263,6 +4317,11 @@ static int tui_multi(void) {
             if (c >= '1' && c <= '7') { chosen = c - '0'; break; }
         }
         if (!chosen) continue;
+        if (chosen == 4) {   /* the rounds are chosen now, never once the workers run */
+            int rounds = tui_ask_repair_rounds(repair_rounds);
+            if (!rounds) continue;
+            repair_rounds = rounds;
+        }
         size_t before = plan.n;
         int t = plan_assign(&plan, count, selected, chosen);
         snprintf(notice_buf, sizeof(notice_buf), "%s task %d (%s): r runs, or select other disks",
@@ -4672,6 +4731,8 @@ int main(int argc,char **argv) {
         claim=claim_device(o.device);
         if(claim<0) { close(fd); return 1; }
         print_target_disk(o.device,size,o.secure_erase?op_label(6):o.zero?op_label(5):o.trim?op_label(7):op_label(4));
+        /* Slow-repair rounds: --repair-rounds, or asked now (never once the operation runs). */
+        if(o.slow_repair && !repair_rounds && isatty(STDIN_FILENO)) repair_rounds=ask_repair_rounds();
         if(!confirm_mutation()) {
             fprintf(stderr,"Confirmation missing or incorrect; no operation performed.\n");
             close(claim); close(fd); return 2;
