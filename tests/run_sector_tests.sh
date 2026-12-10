@@ -300,7 +300,11 @@ if command -v script >/dev/null 2>&1 && command -v timeout >/dev/null 2>&1; then
     [ "$(ls "$T"/par/diskmedic-*/*.log | wc -l)" -eq 2 ] || fail "2 logs expected"
     echo "== $FMT (slow repair: number of rounds chosen with the task, plan not run)"
     rm -rf "$T/par"; mkdir "$T/par"
-    sd_sums() { for n in $(ls /sys/block); do grep -q scsi_debug "/sys/block/$n/device/model" 2>/dev/null && md5sum <"/dev/$n"; done; }
+    sd_sums() { # md5 of each scsi_debug disk; always succeeds, whatever disk comes last (set -e)
+        for n in $(ls /sys/block); do
+            if grep -q scsi_debug "/sys/block/$n/device/model" 2>/dev/null; then md5sum <"/dev/$n"; fi
+        done
+    }
     before=$(sd_sums)
     tui_run keys_repair_rounds
     grep -q 'SLOW REPAIR · NUMBER OF ROUNDS' "$T/ts" || fail "rounds screen missing after choosing slow repair"
